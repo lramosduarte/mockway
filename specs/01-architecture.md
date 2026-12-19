@@ -1,0 +1,245 @@
+# 01 — Architecture, CLI, Logging, OpenTelemetry, and Deployment
+
+> Defines the high-level design of **mockway**, Data Plane vs Control Plane separation, Go package structure, **full observability/logging and OpenTelemetry (OTEL)**, CLI interface, container deployment, and incremental roadmap.
+
+---
+
+## 1. Overview and Design Principles
+
+**mockway** is a single-binary **Go** runtime HTTP mock server combining:
+- **Git-versioned Markdown mocks** (`default/` and `scenarios/`) loaded at startup;
+- **Runtime overrides and new routes** managed via the Admin API or embedded browser UI;
+- **Async webhook chains** (sequential HTTP callbacks with delays, authentication, and conditional branches);
+- **Selective reverse proxy / bypass** (per route, per header, or global fallback, plus Record → Mock);
+- **Complete observability** (structured `stdout` logs with `trace_id`/`span_id`, W3C Trace Context propagation, admin audit log, live SSE Inspector, optional JSONL file sink, and optional OTLP span export).
+
+### Architectural Constraints
+- **Single binary**: the Web UI is embedded via `//go:embed` — no desktop UI, no Node runtime in production.
+- **API-first**: every UI capability is backed by the Admin API (`/_admin/*`).
+- **Zero mandatory external dependencies**: starts with just a `mocks/` directory (or no directory at all in pure runtime mode).
+- **Graceful shutdown**: on `SIGINT`/`SIGTERM`, stops accepting new connections, drains in-flight HTTP requests, and cancels/drains active webhook chains within `--shutdown-timeout` (default `10s`).
+
+---
+
+## 2. Data Plane vs Control Plane (Port Modes)
+
+| Mode | Data Plane (Mock/Proxy Traffic) | Control Plane (Web UI + Admin API) | Best For |
+| --- | --- | --- | --- |
+| **Dual-port (default)** | `:4000` (`/*`) | `:4001` (`/` UI, `/_admin/*` API) | Local dev, Docker Compose, private VPC (zero path collision) |
+| **Single-port (`--single-port`)** | `:8080` (`/*` except `/_mockway/*`) | `:8080/_mockway/` (UI) and `:8080/_mockway/api/*` (API) | PaaS, Cloud Run, Kubernetes Ingress exposing 1 HTTP port |
+
+The single-port admin prefix is configurable via `--admin-prefix` (default `/_mockway`).
+
+```text
+                       ┌─────────────────────────────────────────────────┐
+                       │                 mockway (Go binary)             │
+                       │                                                 │
+Client / App ──:4000──▶│  Data Plane ──▶ Matcher ──▶ Layered Store       │
+                       │    (OTEL)           │             │             │
+                       │                     │     ┌───────┴───────┐     │
+                       │                     │     ▼               ▼     │
+                       │                     │  Mock Resp      Rev Proxy │──▶ Upstream
+                       │                     │     │               │     │    (+ traceparent)
+                       │                     │     ▼               │     │
+                       │                     │  Async Chain ──▶ Webhooks │    (+ traceparent)
+                       │                     │     │               │     │
+                       │                     ▼     ▼               ▼     │
+                       │                  Logger (slog) + Event Bus      │
+                       │                     │            │              │
+                       │                     ▼            ▼              │
+                       │               stdout / JSONL  Inspector + SSE   │
+                       │                                  ▲              │
+Browser / CI ──:4001──▶│  Embedded Web UI ──▶ Admin API ──┴──▶ Audit Log │
+                       └─────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Logging, Audit, and OpenTelemetry Observability
+
+**mockway** logs **all operational activity** across two complementary layers fed by a central event/telemetry pipeline:
+
+### 3.1 Structured Logs (`stdout` via `log/slog`)
+Designed for local terminals (`--log-format text`) and log aggregation platforms in deployment (`--log-format json`, compatible with Loki, Datadog, CloudWatch, ELK).
+
+| Category (`component`) | Level | Minimum Structured Fields |
+| --- | --- | --- |
+| **`traffic`** (Data Plane) | `INFO` | `trace_id`, `span_id`, `parent_span_id`, `event_id`, `request_id`, `method`, `path`, `query`, `status`, `latency_ms`, `mode` (`mock`/`proxy`/`bypass`/`unmatched`), `layer` (`runtime`/`scenario:<name>`/`default`/`fallback_proxy`/`none`), `route_id`, `scenario`, `upstream_url` (if proxy), `remote_addr`, `bytes_in`, `bytes_out` |
+| **`chain`** (Webhooks) | `INFO` / `WARN` / `ERROR` | `trace_id`, `span_id`, `parent_span_id`, `chain_run_id`, `event_id`, `route_id`, `step_index`, `step_id`, `step_status` (`waiting_delay`/`running`/`succeeded`/`failed`/`skipped`/`cancelled`), `attempt`, `method`, `url`, `http_status`, `latency_ms`, `delay_ms`, `error` |
+| **`audit`** (Admin API) | `INFO` | `trace_id`, `span_id`, `audit_id`, `action` (e.g., `route.created`, `route.overridden`, `route.mode_changed`, `route.reverted`, `route.deleted`, `route.expired`, `route.promoted`, `scenario.activated`, `scenario.deactivated`, `scenario.created`, `runtime.reset`, `config.fallback_updated`, `mocks.reloaded`), `target_id`, `actor` (IP / optional `X-Actor`), `summary` |
+| **`loader`** (Boot / Watch) | `INFO` / `WARN` / `ERROR` | `mocks_dir`, `default_routes`, `scenarios_count`, `file`, `warnings`, `error` |
+| **`lifecycle`** | `INFO` | `event` (`startup`/`shutdown`), `data_addr`, `admin_addr`, `single_port`, `otel_enabled`, `active_chains_drained` |
+
+### 3.2 Detail Control, Redaction, and JSONL Persistence
+- **Bodies in `stdout`**: disabled by default (`--log-bodies=false`) to keep container logs concise; when enabled (`--log-bodies=true` or `logging.include_bodies: true`), appends `req_body` and `res_body` capped at `inspector.max_body_bytes`.
+- **Sensitive Header Redaction**: in `stdout` logs, headers listed in `logging.redact_headers` (default: `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`) are masked as `"[REDACTED]"`. Redaction **never** mutates actual HTTP traffic; it can be disabled locally via `--log-redact=false`.
+- **Optional JSONL File Sink (`--log-file ./mockway-events.jsonl`)**: when set, appends every complete event (`traffic`, `chain`, `audit`) as a newline-delimited JSON record on disk (concurrency-safe), preserving full history beyond the in-memory ring buffer.
+
+### 3.3 In-Memory Full-Payload Inspector + SSE
+For interactive debugging, all events (including full headers, bodies, and step-by-step Chain timelines) are retained in an in-memory ring buffer and streamed live via `GET /_admin/events` and `GET /_admin/events/stream` (specified in [`04-chain-and-proxy.md`](./04-chain-and-proxy.md)).
+
+### 3.4 Request Correlation (`X-Request-Id` / `event_id`)
+- If an incoming request carries `X-Request-Id`, **mockway** preserves it as `request_id`; otherwise it generates a UUID/ULID.
+- Data Plane responses include `X-Mockway-Event-Id: <event_id>`, `X-Mockway-Layer: <layer>`, and (when enabled) `X-Trace-Id: <trace_id>` for instant lookup in logs and the Inspector.
+
+### 3.5 OpenTelemetry (OTEL) — W3C Trace Context, Spans, and OTLP Export
+
+**mockway** is natively compatible with **OpenTelemetry** (`go.opentelemetry.io/otel`) and **W3C Trace Context / Baggage**:
+
+1. **Always-on extraction & ID generation**:
+   - Extracts `traceparent`, `tracestate`, and `baggage` on every incoming HTTP request (Data Plane and Control Plane) via official W3C propagators (`propagation.TraceContext` + `propagation.Baggage`).
+   - If `traceparent` is absent, generates a valid W3C `trace_id` (32 lowercase hex) and `span_id` (16 lowercase hex).
+   - Every `log/slog` record, Inspector event, and JSONL entry emitted within the request context automatically includes `trace_id` and `span_id` (plus `parent_span_id` when applicable).
+2. **Forward propagation (Proxy & Chains)**:
+   - **Proxy / Bypass**: opens a child client span (`mockway.proxy`, `SpanKindClient`) and injects updated `traceparent`, `tracestate`, and `baggage` headers into the upstream request.
+   - **Chains (Webhooks)**: preserves `trace_id`, `tracestate`, and `baggage` from the triggering request, creating an async `mockway.chain` span (`SpanKindInternal`) and a child `mockway.chain.step` span (`SpanKindClient`) per step, injecting W3C headers into every outgoing webhook call. This preserves end-to-end distributed traces across async callbacks (`App → mockway → Step 1 → Webhook back to App`).
+3. **Spans & Semantic Conventions**:
+   - `mockway.http` (`SpanKindServer`): `http.request.method`, `url.path`, `http.response.status_code`, `mockway.mode`, `mockway.layer`, `mockway.route_id`, `mockway.scenario`, `mockway.event_id`.
+   - `mockway.proxy` (`SpanKindClient`): `http.request.method`, `url.full`, `server.address`, `http.response.status_code`.
+   - `mockway.chain` (`SpanKindInternal`): `mockway.chain_run_id`, `mockway.route_id`, `mockway.event_id`.
+   - `mockway.chain.step` (`SpanKindClient`): `mockway.step.index`, `mockway.step.id`, `mockway.step.status`, `http.request.method`, `url.full`, `http.response.status_code`.
+4. **Optional OTLP export**:
+   - When `OTEL_EXPORTER_OTLP_ENDPOINT` (or `--otel-endpoint`) is set, exports spans via OTLP (`http/protobuf` default or `grpc`), honoring standard OTEL environment variables (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER`).
+   - When **no** OTLP collector is configured, the TracerProvider operates locally with zero network export — preserving **100% of W3C header propagation and `trace_id`/`span_id` log correlation**.
+
+---
+
+## 4. Go Package Layout
+
+```text
+mockway/
+├── cmd/
+│   └── mockway/
+│       └── main.go              # CLI subcommands (serve, validate, list), flags, wiring, graceful shutdown
+├── internal/
+│   ├── domain/                  # Pure models (Route, Match, Response, ChainStep, Scenario, Event, AuditEvent, Config)
+│   ├── parser/                  # .md parser & serializer ↔ domain.Route + _config.yaml loader
+│   ├── template/                # {{...}} template engine + JSON-aware interpolation + helpers
+│   ├── expr/                    # Safe compilation & evaluation of boolean `when` expressions
+│   ├── store/                   # Thread-safe layered store (default, scenarios, runtime, TTL/times)
+│   ├── matcher/                 # Route matching (params, wildcards, headers/query/body_json/when) & tie-breaking
+│   ├── proxy/                   # httputil.ReverseProxy, path rewrite, conditional bypass & traffic capture
+│   ├── chain/                   # Async webhook executor, delays, retries, auth presets/HMAC & OTEL child spans
+│   ├── inspector/               # Ring buffer (traffic, chain, audit), SSE pub/sub & optional JSONL sink
+│   ├── logging/                 # log/slog setup, trace_id/span_id enrichment & header redaction
+│   ├── telemetry/               # OTEL TracerProvider, W3C TraceContext/Baggage propagators & OTLP exporter
+│   ├── server/                  # Data Plane HTTP handler (orchestrates matcher, store, mock, proxy, chain)
+│   ├── admin/                   # Admin API handlers, SSE stream & audit recording
+│   ├── watcher/                 # Optional file watcher (--watch) for local hot-reload
+│   └── ui/                      # Embedded HTML/CSS/JS assets via //go:embed
+├── specs/                       # Normative specifications (this directory)
+├── docs/                        # Practical user guide
+├── examples/mocks/              # Working examples validated in CI
+├── AGENTS.md
+└── README.md
+```
+
+---
+
+## 5. CLI Interface and Environment Variables
+
+### Subcommands
+
+```bash
+# 1. Start server (default dual-port mode)
+mockway serve \
+  --mocks ./mocks \
+  --port 4000 \
+  --admin-port 4001 \
+  --watch
+
+# 2. Start in single-port mode (ideal for containers / PaaS)
+mockway serve \
+  --mocks /app/mocks \
+  --port 8080 \
+  --single-port \
+  --admin-prefix /_mockway \
+  --log-format json
+
+# 3. Validate all .md files and _config.yaml (CI / pre-commit)
+mockway validate --mocks ./mocks [--strict]
+
+# 4. List discovered default routes and scenarios
+mockway list --mocks ./mocks [--format table|json]
+```
+
+### Flags & Environment Variables (`serve`)
+
+| CLI Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--mocks` | `MOCKWAY_MOCKS_DIR` | `""` | Path to mocks directory (`default/`, `scenarios/`, `_config.yaml`). Empty = pure runtime mode. |
+| `--host` | `MOCKWAY_HOST` | `0.0.0.0` | HTTP bind interface |
+| `--port` | `MOCKWAY_PORT` | `4000` | Data Plane port (or unified port when `--single-port` is enabled) |
+| `--admin-port` | `MOCKWAY_ADMIN_PORT` | `4001` | Control Plane port (ignored when `--single-port` is enabled) |
+| `--single-port` | `MOCKWAY_SINGLE_PORT` | `false` | Serve Data Plane + Web UI/Admin API on a single port |
+| `--admin-prefix` | `MOCKWAY_ADMIN_PREFIX` | `/_mockway` | UI/Admin API URL prefix in single-port mode |
+| `--admin-token` | `MOCKWAY_ADMIN_TOKEN` | `""` | Optional bearer token to protect the Admin API (Phase 2) |
+| `--scenario` | `MOCKWAY_SCENARIO` | `""` | Global scenario activated at boot |
+| `--fallback-proxy` | `MOCKWAY_FALLBACK_PROXY` | `""` | Enables and sets global fallback proxy URL (overrides `_config.yaml`) |
+| `--watch` | `MOCKWAY_WATCH` | `false` | Watch `.md` files and hot-reload changes automatically |
+| `--log-level` | `MOCKWAY_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `--log-format` | `MOCKWAY_LOG_FORMAT` | `text` | `text` or `json` |
+| `--log-bodies` | `MOCKWAY_LOG_BODIES` | `false` | Include request/response bodies in `stdout` logs |
+| `--log-redact` | `MOCKWAY_LOG_REDACT` | `true` | Redact sensitive headers in `stdout` logs |
+| `--log-file` | `MOCKWAY_LOG_FILE` | `""` | Optional file path to persist all events as JSONL |
+| `--otel-endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | `""` | Optional OTLP collector endpoint (empty = W3C propagation & trace IDs in logs without span export) |
+| `--otel-protocol` | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | OTLP protocol (`http/protobuf` or `grpc`) |
+| `--otel-service-name` | `OTEL_SERVICE_NAME` | `mockway` | OTEL `service.name` resource attribute |
+| `--shutdown-timeout` | `MOCKWAY_SHUTDOWN_TIMEOUT` | `10s` | Maximum graceful shutdown drain timeout |
+
+---
+
+## 6. Container Deployment (Example)
+
+```dockerfile
+# Build single binary
+FROM golang:1.24-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/mockway ./cmd/mockway
+
+# Minimal final image
+FROM gcr.io/distroless/static-debian12
+COPY --from=builder /out/mockway /usr/local/bin/mockway
+ENTRYPOINT ["/usr/local/bin/mockway"]
+CMD ["serve"]
+```
+
+Packaging a service repository's own `mocks/` directory for QA/staging:
+
+```dockerfile
+FROM mockway:latest
+COPY ./mocks /mocks
+ENV MOCKWAY_MOCKS_DIR=/mocks
+ENV MOCKWAY_PORT=8080
+ENV MOCKWAY_SINGLE_PORT=true
+ENV MOCKWAY_LOG_FORMAT=json
+ENV OTEL_SERVICE_NAME=payments-mock
+EXPOSE 8080
+```
+
+---
+
+## 7. Incremental Roadmap
+
+### Phase 1 — Core MVP (`v0.1`)
+- [ ] `internal/domain`, `internal/parser` (`.md` + `_config.yaml`), and `mockway validate` / `mockway list`.
+- [ ] `internal/template` (variables, helpers, JSON-aware mode) + `internal/expr` (safe boolean `when`).
+- [ ] `internal/store` + `internal/matcher` (layers, tie-breaking, `times`, `ttl`, global & per-request scenarios).
+- [ ] `internal/proxy` (per-route, header bypass, global fallback) + `internal/server` (Data Plane).
+- [ ] `internal/chain` (sequential steps, delays, `when`, retries, `bearer`/`basic`/`api-key`/`hmac-sha256`/`preset`).
+- [ ] `internal/logging` (`slog` + `trace_id`/`span_id` + redaction) + `internal/telemetry` (OTEL W3C TraceContext/Baggage + optional OTLP) + `internal/inspector` (ring buffer, SSE, audit, optional JSONL).
+- [ ] `internal/admin` (complete Admin API) + `internal/ui` (embedded Web UI with Routes, Form/Markdown Editor, Visual Flow Diagram, Scenarios, and Live Inspector).
+
+### Phase 2 — Ergonomics & Shared Environments (`v0.2`)
+- [ ] `internal/watcher` (`--watch` local hot-reload).
+- [ ] Optional Admin API/UI authentication (`--admin-token`).
+- [ ] Zip/bundle Markdown export for full scenarios.
+- [ ] Partial chain replay (starting from a specific step).
+
+### Phase 3 — Optional Extensions (`v0.3`)
+- [ ] Optional SQLite persistence for runtime state (`--state-db`).
+- [ ] OpenAPI / HAR importer to scaffold initial `.md` files.
+- [ ] Mocked SSE / WebSocket endpoints on the Data Plane.

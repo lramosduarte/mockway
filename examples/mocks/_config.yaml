@@ -1,0 +1,42 @@
+fallback_proxy:
+  enabled: false
+  target: "https://api-dev.example.local"
+  preserve_host: false
+  timeout: "15s"
+  set_headers:
+    x-forwarded-by: "mockway"
+
+bypass:
+  header: "X-Mock-Bypass"
+
+scenario_header: "X-Mock-Scenario"
+
+auth_presets:
+  default_webhook:
+    type: "hmac-sha256"
+    header: "X-Webhook-Signature"
+    prefix: "sha256="
+    secret: "{{env.WEBHOOK_SECRET}}"
+
+inspector:
+  max_events: 500
+  max_body_bytes: 262144
+
+logging:
+  level: "info"
+  format: "text"
+  include_bodies: false
+  redact_headers:
+    - authorization
+    - proxy-authorization
+    - cookie
+    - set-cookie
+    - x-api-key
+  jsonl_file: ""
+
+telemetry:
+  service_name: "mockway"
+  propagate_trace: true
+  response_trace_header: true
+  otlp_endpoint: ""
+  otlp_protocol: "http/protobuf"

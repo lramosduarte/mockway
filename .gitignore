@@ -1,0 +1,19 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+mockway
+*.exe
+*.out
+coverage.txt
+
+# Local state & env
+.env
+.env.local
+*.db
+*.sqlite
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

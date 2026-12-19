@@ -1,0 +1,373 @@
+# 05 — Admin API Contract (`/_admin/*`)
+
+> Defines all Control Plane HTTP endpoints of **mockway**, their JSON and Markdown payloads, status codes, and error conventions. The embedded Web UI (`06-web-ui.md`) consumes exclusively this API.
+
+---
+
+## 1. General Conventions
+
+- **Base URL**:
+  - Dual-port mode (default): `http://<host>:4001/_admin`
+  - Single-port mode (`--single-port`): `http://<host>:<port><admin-prefix>/api` (default `/_mockway/api`)
+- **Default `Content-Type`**: `application/json; charset=utf-8`.
+- **Markdown input**: `POST /_admin/routes` and `PUT /_admin/routes/:id` accept both `application/json` and `text/markdown` (following `03-markdown-dsl.md`).
+- **Audit logging**: every mutating call (`POST`, `PUT`, `PATCH`, `DELETE`) automatically writes a structured `slog` record (`component=audit`) and publishes an `audit` event to the Inspector. Callers may pass an optional `X-Actor: <identity>` header (e.g., developer name or CI job ID).
+- **Standard Error Envelope**:
+
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "match.path must start with '/'",
+    "details": [
+      { "field": "match.path", "message": "invalid value 'v1/users'" }
+    ]
+  }
+}
+```
+
+| HTTP Status | Typical `error.code` | When Returned |
+| --- | --- | --- |
+| `400` | `invalid_payload` / `validation_error` | Malformed JSON/Markdown or validation rule violation |
+| `401` | `unauthorized` | Missing or invalid token when `--admin-token` is enabled |
+| `404` | `not_found` | Route, scenario, event, or chain run does not exist |
+| `409` | `conflict` | Invalid state transition (e.g., attempting to delete a disk scenario) |
+| `500` | `internal_error` | Unexpected internal error |
+
+---
+
+## 2. Status, Configuration, and Global Controls
+
+### `GET /_admin/status`
+Returns an operational summary of the running server.
+
+**Response `200 OK`:**
+```json
+{
+  "version": "0.1.0",
+  "uptime_seconds": 1432,
+  "mocks_dir": "./examples/mocks",
+  "active_scenario": "",
+  "routes": {
+    "default": 4,
+    "scenario": 0,
+    "overridden": 1,
+    "runtime": 1,
+    "total_effective": 5
+  },
+  "scenarios_count": 3,
+  "fallback_proxy": {
+    "enabled": false,
+    "target": "https://api-dev.example.local"
+  },
+  "inspector": {
+    "events_stored": 47,
+    "max_events": 500,
+    "active_chains": 1
+  }
+}
+```
+
+### `PATCH /_admin/config/fallback-proxy`
+Enables, disables, or updates the global fallback proxy target at runtime.
+
+**Request:**
+```json
+{
+  "enabled": true,
+  "target": "https://api-dev.example.local",
+  "preserve_host": false,
+  "timeout": "15s"
+}
+```
+**Response:** `200 OK` with updated configuration. Emits audit event `config.fallback_updated`.
+
+### `POST /_admin/runtime/reset`
+Clears **all** routes and overrides in the Runtime layer (leaving `default/`, disk `scenarios/`, and optionally runtime scenarios intact).
+
+**Request (optional):**
+```json
+{
+  "deactivate_scenario": true,
+  "include_runtime_scenarios": false
+}
+```
+**Response `200 OK`:**
+```json
+{
+  "removed_routes": 2,
+  "scenario_deactivated": true
+}
+```
+
+### `POST /_admin/reload`
+Atomically reloads `_config.yaml`, `default/`, and `scenarios/` from disk. If any file fails validation, the previous valid snapshot remains active and the endpoint returns `400` with per-file diagnostics.
+
+**Response `200 OK`:**
+```json
+{
+  "reloaded": true,
+  "default_routes": 4,
+  "scenarios": ["insufficient-funds", "gateway-outage", "fraud-review"],
+  "warnings": []
+}
+```
+
+---
+
+## 3. Routes (Mocks & Proxies)
+
+### `GET /_admin/routes`
+Lists all effective routes.
+
+**Optional query params:**
+- `layer`: `default` | `scenario` | `overridden` | `runtime`
+- `mode`: `mock` | `proxy` | `off`
+- `tag`: filter by tag
+- `q`: substring search across `id`, `name`, and `match.path`
+
+**Response `200 OK`:**
+```json
+{
+  "active_scenario": "",
+  "routes": [
+    {
+      "id": "payments-create",
+      "name": "Create payment (happy path + webhook)",
+      "layer": "default",
+      "mode": "mock",
+      "priority": 0,
+      "tags": ["payments", "webhooks"],
+      "match": {
+        "method": "POST",
+        "path": "/v1/payments/:merchantId",
+        "headers": { "x-api-key": "*" },
+        "when": ""
+      },
+      "response_status": 202,
+      "has_chain": true,
+      "chain_steps": 2,
+      "has_proxy": true,
+      "remaining_times": 0,
+      "expires_at": null,
+      "source_file": "default/payments/create.md"
+    }
+  ]
+}
+```
+
+### `GET /_admin/routes/:id`
+Returns the full route definition (including `response`, `chain`, `proxy`, `description`, serialized `markdown`, and — when `layer == "overridden"` — the underlying `original` route).
+
+### `POST /_admin/routes`
+Creates a route in the **Runtime** layer (or overrides an existing `default`/scenario route with the same `id`).
+
+- **With `Content-Type: application/json`:**
+```json
+{
+  "id": "refund-runtime",
+  "name": "Quick refund",
+  "mode": "mock",
+  "priority": 0,
+  "times": 0,
+  "ttl": "1h",
+  "tags": ["refunds"],
+  "match": {
+    "method": "POST",
+    "path": "/v1/refunds",
+    "headers": { "x-api-key": "*" },
+    "when": "req.body.amount > 0"
+  },
+  "response": {
+    "status": 202,
+    "delay": "100ms",
+    "headers": { "content-type": "application/json" },
+    "body_type": "json",
+    "body": "{\"refund_id\":\"ref_{{random_id}}\",\"status\":\"PROCESSING\"}"
+  },
+  "chain": [
+    {
+      "id": "notify",
+      "name": "Notify refund completed",
+      "delay": "1s",
+      "method": "POST",
+      "url": "{{req.body.callback_url}}",
+      "auth": { "type": "preset", "name": "default_webhook" },
+      "body_type": "json",
+      "body": "{\"event\":\"refund.completed\",\"refund_id\":\"{{res.body.refund_id}}\"}"
+    }
+  ]
+}
+```
+> **Ergonomic shortcut**: if `response.body` (or `chain[].body`) is supplied as a **JSON object or array** rather than an escaped string, the server automatically serializes it to a JSON string and sets `body_type: "json"`.
+
+- **With `Content-Type: text/markdown`**: submits a raw `.md` document following `03-markdown-dsl.md`.
+
+**Response:** `201 Created` (or `200 OK` if overriding an existing route) with the full route object.
+
+### `PUT /_admin/routes/:id`
+Updates or creates a Runtime override specifically for `:id` (accepts `application/json` or `text/markdown`).
+
+### `PATCH /_admin/routes/:id/mode`
+Quickly toggles a route's execution mode at runtime (if the route is `default`, creates a minimal Runtime override changing only `mode` and optionally `proxy.target`).
+
+**Request:**
+```json
+{
+  "mode": "proxy",
+  "proxy_target": "https://api-dev.customers.local"
+}
+```
+**Response:** `200 OK` with updated route.
+
+### `POST /_admin/routes/:id/revert`
+Removes the Runtime override for a route defined in `default/` or the active scenario, restoring the underlying definition.
+- Returns `200 OK` with the restored route (or `404` if no Runtime override exists).
+
+### `DELETE /_admin/routes/:id`
+Removes `:id` from the Runtime layer.
+- For `layer: "runtime"` routes, removes the route (`200 OK`).
+- For `layer: "overridden"` routes, behaves like `revert` (`200 OK`, with `"reverted_to": "default"`).
+- For untouched disk routes, returns `409 Conflict` advising `PATCH /:id/mode` with `{"mode": "off"}`.
+
+### `GET /_admin/routes/:id/export`
+Returns the route serialized as **Markdown** (`Content-Type: text/markdown; charset=utf-8`), ready to commit into `mocks/default/` or `mocks/scenarios/`.
+
+### `POST /_admin/routes/:id/trigger-chain`
+Manually triggers the `Chain` of route `:id` without invoking the Data Plane.
+
+**Request (optional):**
+```json
+{
+  "req": {
+    "params": { "merchantId": "merchant-42" },
+    "headers": { "x-api-key": "dev-key" },
+    "body": { "amount": 25000, "callback_url": "http://localhost:8080/webhooks" }
+  },
+  "res": {
+    "status": 202,
+    "body": { "payment_id": "pay_manual_123" }
+  }
+}
+```
+**Response `202 Accepted`:**
+```json
+{
+  "chain_run_id": "chn_01JXYZ9C00112233",
+  "route_id": "payments-create",
+  "status": "running"
+}
+```
+
+---
+
+## 4. Scenarios
+
+### `GET /_admin/scenarios`
+Lists all available scenarios (disk and runtime).
+
+**Response `200 OK`:**
+```json
+{
+  "active": "insufficient-funds",
+  "scenarios": [
+    {
+      "name": "insufficient-funds",
+      "source": "disk",
+      "active": true,
+      "routes_count": 1,
+      "route_ids": ["payments-create"]
+    },
+    {
+      "name": "installment-12x-bug",
+      "source": "runtime",
+      "active": false,
+      "routes_count": 2,
+      "route_ids": ["payments-create", "payments-get"]
+    }
+  ]
+}
+```
+
+### `GET /_admin/scenarios/:name`
+Returns details and routes belonging to scenario `:name`.
+
+### `POST /_admin/scenarios`
+Creates a runtime scenario (either by snapshotting the current Runtime layer or supplying explicit routes).
+
+**Request (snapshot current overrides):**
+```json
+{
+  "name": "installment-12x-bug",
+  "from_runtime": true,
+  "clear_runtime": false
+}
+```
+**Response:** `201 Created`.
+
+### `POST /_admin/scenarios/:name/activate`
+Activates scenario `:name` globally. Returns `200 OK` (or `404` if not found).
+
+### `POST /_admin/scenarios/deactivate`
+Deactivates the global scenario (returns to `default`). Returns `200 OK`.
+
+### `DELETE /_admin/scenarios/:name`
+Deletes a runtime scenario (`source: "runtime"`). Returns `409 Conflict` for disk scenarios.
+
+### `GET /_admin/scenarios/:name/export`
+Exports all routes in the scenario as Markdown (`{"scenario": "...", "files": {"create-payment.md": "---\n..."}}`).
+
+---
+
+## 5. Inspector, Events, Audit Logs, and Chains
+
+### `GET /_admin/events`
+Lists events stored in the ring buffer (newest first).
+
+**Optional query params:**
+- `type`: `traffic` | `audit` (empty returns both)
+- `method`: `GET`, `POST`, ...
+- `path`: path substring
+- `layer`: `default` | `scenario` | `runtime` | `fallback_proxy` | `none`
+- `mode`: `mock` | `proxy` | `bypass` | `unmatched`
+- `route_id`: filter by route ID
+- `trace_id`: filter by OTEL `trace_id` (returns all correlated events for that trace)
+- `status`: exact status code or class (`2xx`, `4xx`, `5xx`)
+- `limit`: max items returned (default `100`)
+
+**Response `200 OK`:**
+```json
+{
+  "total": 47,
+  "events": [ /* event objects matching schemas in 04-chain-and-proxy.md */ ]
+}
+```
+
+### `GET /_admin/events/:eventId`
+Returns the full event detail (including the attached `chain_run` object if a chain was triggered).
+
+### `GET /_admin/events/stream`
+Live **SSE** stream (`text/event-stream`) with optional `?types=traffic,chain,audit` filter.
+
+### `DELETE /_admin/events`
+Clears the in-memory Inspector ring buffer (does not truncate any `--log-file` on disk).
+
+### `POST /_admin/events/:eventId/promote`
+Converts a captured `traffic` event (Record → Mock) into a new Runtime mock route.
+
+**Request (optional — defaults are inferred from the event):**
+```json
+{
+  "id": "customers-recorded",
+  "name": "Recorded customer from proxy",
+  "path": "/v1/customers/:customerId",
+  "tags": ["recorded"]
+}
+```
+**Response `201 Created`:** returns the created Runtime route.
+
+### `GET /_admin/chains/:runId`
+Returns the full state and step-by-step history of a `ChainRun`.
+
+### `POST /_admin/chains/:runId/replay`
+Replays a prior `ChainRun` using its original captured `req` and `res` context. Returns `202 Accepted` with the new `chain_run_id`.

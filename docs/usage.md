@@ -1,0 +1,332 @@
+# Practical Usage Guide — mockway
+
+This guide walks through common **mockway** workflows, from local development to deploying a repository-backed `mocks/` folder with runtime overrides, scenarios, webhooks, proxy/bypass, and OpenTelemetry tracing.
+
+---
+
+## 1. Starting with Repository Default Mocks
+
+Given a `mocks/` folder containing `default/` and `scenarios/` (see [`examples/mocks/`](../examples/mocks/)):
+
+```bash
+mockway serve \
+  --mocks ./examples/mocks \
+  --port 4000 \
+  --admin-port 4001 \
+  --watch
+```
+
+Immediately on startup:
+- All `.md` files under `mocks/default/` are **active automatically**.
+- Scenarios under `mocks/scenarios/` are **loaded and ready** to activate.
+- **Data Plane (Application traffic)**: `http://localhost:4000`
+- **Web UI (Browser)**: `http://localhost:4001`
+- **Admin API**: `http://localhost:4001/_admin/...`
+
+Calling a `default` route right away (with a W3C `traceparent` header):
+
+```bash
+curl -X POST http://localhost:4000/v1/payments/merchant-42 \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: dev-key" \
+  -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
+  -d '{
+    "amount": 5000,
+    "currency": "USD",
+    "callback_url": "http://localhost:8080/webhooks/payments"
+  }'
+```
+
+The server responds `202 Accepted` using `default/payments/create.md` and asynchronously executes its `## Chain` (fetching an OAuth token, then sending the approval webhook while propagating the same OTEL `trace_id` with new child spans).
+
+---
+
+## 2. Overriding a Default Mock at Runtime
+
+When the server is already running (locally or in QA) and you want to override `POST /v1/payments/:merchantId` without editing files or redeploying:
+
+### Option A — Via Admin API with JSON
+
+```bash
+curl -X PUT http://localhost:4001/_admin/routes/payments-create \
+  -H "Content-Type: application/json" \
+  -H "X-Actor: dev-local" \
+  -d '{
+    "name": "Create payment (manual override)",
+    "mode": "mock",
+    "match": {
+      "method": "POST",
+      "path": "/v1/payments/:merchantId"
+    },
+    "response": {
+      "status": 202,
+      "delay": "50ms",
+      "headers": { "content-type": "application/json" },
+      "body": {
+        "payment_id": "pay_custom_999",
+        "status": "MANUAL_OVERRIDE",
+        "merchant_id": "{{req.params.merchantId}}"
+      }
+    }
+  }'
+```
+
+In the browser UI, the route immediately shows the **`overridden`** badge.
+
+### Option B — Via Admin API with Raw Markdown
+
+```bash
+curl -X POST http://localhost:4001/_admin/routes \
+  -H "Content-Type: text/markdown" \
+  --data-binary @- <<'EOF'
+---
+id: payments-create
+name: Instant approval override
+mode: mock
+match:
+  method: POST
+  path: /v1/payments/:merchantId
+---
+
+## Response
+```yaml
+status: 201
+```
+```json
+{
+  "payment_id": "pay_{{random_id}}",
+  "status": "APPROVED_INSTANT",
+  "fee": 0
+}
+```
+EOF
+```
+
+### Option C — In the Browser Web UI
+1. Open `http://localhost:4001`.
+2. Click **Edit / Override** on `POST /v1/payments/:merchantId` (`default`).
+3. Edit the JSON (or switch to the **Raw Markdown** tab) and save to runtime.
+
+### Reverting Back to Repository Defaults
+
+```bash
+# Revert a single overridden route
+curl -X POST http://localhost:4001/_admin/routes/payments-create/revert
+
+# Or reset ALL runtime overrides and runtime-only routes
+curl -X POST http://localhost:4001/_admin/runtime/reset
+```
+
+---
+
+## 3. Adding a Brand-New Route & Webhook at Runtime
+
+Add an endpoint that does not exist in `default/` yet:
+
+```bash
+curl -X POST http://localhost:4001/_admin/routes \
+  -H "Content-Type: text/markdown" \
+  --data-binary @- <<'EOF'
+---
+id: refund-runtime
+name: Quick refund (runtime)
+mode: mock
+match:
+  method: POST
+  path: /v1/refunds
+---
+
+## Response
+```yaml
+status: 202
+```
+```json
+{
+  "refund_id": "ref_{{random_id}}",
+  "payment_id": "{{req.body.payment_id}}",
+  "status": "PROCESSING"
+}
+```
+
+## Chain
+
+### 1. Notify refund completed
+```yaml
+delay: 1s
+method: POST
+url: "{{req.body.callback_url}}"
+auth:
+  type: preset
+  name: default_webhook
+headers:
+  content-type: application/json
+```
+```json
+{
+  "event": "refund.completed",
+  "refund_id": "{{res.body.refund_id}}",
+  "payment_id": "{{req.body.payment_id}}"
+}
+```
+EOF
+```
+
+Promote it to Git whenever you are happy with it:
+
+```bash
+curl http://localhost:4001/_admin/routes/refund-runtime/export > mocks/default/payments/refund.md
+```
+
+---
+
+## 4. Conditional Routes & Chain Branching (Style A)
+
+When the same endpoint must respond differently depending on request data (e.g., high-value payments enter manual review and trigger a different webhook chain), define a route with higher `priority` and a `match.when` expression (see [`examples/mocks/default/payments/create-high-value.md`](../examples/mocks/default/payments/create-high-value.md)):
+
+- `amount: 5000` ($50.00) → matches `payments-create` (`priority: 0`) → responds `PENDING` and sends the approval webhook.
+- `amount: 25000` ($250.00) → matches `payments-create-high-value` (`priority: 10`, `when: req.body.amount > 10000`) → responds `UNDER_REVIEW`, waits `500ms` to call `/oauth/token`, and:
+  - if `steps.auth.status == 200`, waits `2s` and sends the reviewed webhook;
+  - if `steps.auth.status >= 400 || steps.auth.error != ""`, waits `1s` and alerts `/webhooks/failures`.
+
+In the **Web UI**, open the route and click **Flow** to inspect the full visual diagram (Match → Response → Chain steps, delays, and branches).
+
+---
+
+## 5. Testing Retries with Ephemeral Overrides (`times` and `ttl`)
+
+To verify that your client retries twice and succeeds on the 3rd attempt, create a runtime override with `times: 2`:
+
+```bash
+curl -X PUT http://localhost:4001/_admin/routes/payments-create \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "mock",
+    "times": 2,
+    "match": { "method": "POST", "path": "/v1/payments/:merchantId" },
+    "response": {
+      "status": 500,
+      "body": { "error": "temporary_gateway_error" }
+    }
+  }'
+```
+
+- **1st call**: returns `500` (`remaining_times: 1`)
+- **2nd call**: returns `500` (`remaining_times: 0` → override automatically evicted)
+- **3rd call**: automatically falls back to `default` (`202` + webhook chain).
+
+Add `"ttl": "30m"` on shared QA environments so temporary overrides clean themselves up automatically.
+
+---
+
+## 6. Working with Scenarios
+
+Scenarios live in `mocks/scenarios/<name>/` and contain only the diff over `default/`.
+
+### Activate Globally (UI or API)
+
+```bash
+# List available scenarios
+curl http://localhost:4001/_admin/scenarios
+
+# Activate "insufficient-funds" globally
+curl -X POST http://localhost:4001/_admin/scenarios/insufficient-funds/activate
+
+# Return to defaults
+curl -X POST http://localhost:4001/_admin/scenarios/deactivate
+```
+
+### Scope Per Request (Shared QA / Parallel CI)
+
+```bash
+# Uses "fraud-review" only for this request
+curl -X POST http://localhost:4000/v1/payments/merchant-42 \
+  -H "X-Mock-Scenario: fraud-review" \
+  -H "X-Api-Key: dev-key" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": 500000, "callback_url": "http://localhost:8080/webhooks/payments"}'
+
+# Concurrent requests without the header keep receiving default behavior
+```
+
+### Snapshot Current Runtime Overrides as a Reusable Scenario
+
+```bash
+curl -X POST http://localhost:4001/_admin/scenarios \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "installment-12x-bug",
+    "from_runtime": true
+  }'
+```
+
+---
+
+## 7. Proxy / Bypass Mode & Record → Mock
+
+### Toggle a Single Route to Proxy at Runtime
+
+`GET /v1/customers/:customerId` already defines `proxy.target`. Forward only that route to the real upstream while keeping payments mocked:
+
+```bash
+curl -X PATCH http://localhost:4001/_admin/routes/customers-get/mode \
+  -H "Content-Type: application/json" \
+  -d '{"mode": "proxy"}'
+```
+
+Or click the inline **`Proxy`** toggle in the Web UI.
+
+### Bypass Mock for a Single Request
+
+```bash
+curl http://localhost:4000/v1/customers/cus_123 \
+  -H "X-Mock-Bypass: true"
+```
+
+### Enable Global Fallback Proxy
+
+```bash
+curl -X PATCH http://localhost:4001/_admin/config/fallback-proxy \
+  -H "Content-Type: application/json" \
+  -d '{
+    "enabled": true,
+    "target": "https://api-dev.example.local"
+  }'
+```
+
+### Promote a Real Proxied Call to a Mock (Record → Mock)
+
+1. Trigger the request through the proxy.
+2. In the browser **Inspector & Logs** tab (`http://localhost:4001`), select the event and click **Save as Mock** — or via API:
+
+```bash
+curl -X POST http://localhost:4001/_admin/events/evt_01JXYZ.../promote
+```
+
+---
+
+## 8. Deploying with Mocks, Structured Logs, and OpenTelemetry
+
+In Docker, Kubernetes, or Cloud Run (single HTTP port + JSON logs + OTEL):
+
+```bash
+mockway serve \
+  --mocks /app/mocks \
+  --port 8080 \
+  --single-port \
+  --admin-prefix /_mockway \
+  --log-format json \
+  --log-file /var/log/mockway/events.jsonl \
+  --otel-endpoint http://otel-collector:4318 \
+  --otel-service-name payments-mock
+```
+
+- **Data Plane**: `https://mocks.dev.internal/v1/...`
+- **Web UI**: `https://mocks.dev.internal/_mockway/`
+- **Admin API**: `https://mocks.dev.internal/_mockway/api/routes`
+- **Observability**: every request (`traffic`), webhook step (`chain`), and admin mutation (`audit`) is logged with `trace_id` and `span_id` on `stdout`, optionally persisted to JSONL, and streamed live to the browser Inspector (filterable by `?trace_id=`).
+
+Validate all repository `.md` files in CI before deploying:
+
+```bash
+mockway validate --mocks ./mocks
+```
