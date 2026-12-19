@@ -1,7 +1,7 @@
 # Binaries & build artifacts
 /bin/
 /dist/
-mockway
+/mockway
 *.exe
 *.out
 coverage.txt

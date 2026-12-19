@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="mockway-api-base" content="__MOCKWAY_API_BASE__" />
+  <title>mockway — Runtime Mock, Chain &amp; Proxy Control</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">mockway</span>
+      <span id="sse-badge" class="pill pill-warn">Connecting...</span>
+      <label class="ctrl-group">
+        <span class="ctrl-label">Scenario</span>
+        <select id="scenario-select"></select>
+      </label>
+      <div class="ctrl-group">
+        <span class="ctrl-label">Fallback Proxy</span>
+        <button id="fallback-toggle" class="btn btn-sm">OFF</button>
+        <input id="fallback-target" type="text" placeholder="https://upstream.local" />
+        <button id="fallback-save" class="btn btn-sm">Set</button>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="runtime-badge" class="pill pill-neutral">0 runtime</span>
+      <button id="btn-reset" class="btn btn-sm btn-danger">Reset Runtime</button>
+      <button id="btn-reload" class="btn btn-sm">Reload .md</button>
+      <button id="btn-new-route" class="btn btn-primary btn-sm">+ New Route</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="routes">Routes <span id="tab-routes-count" class="count">0</span></button>
+    <button class="tab" data-tab="scenarios">Scenarios <span id="tab-scenarios-count" class="count">0</span></button>
+    <button class="tab" data-tab="inspector">Inspector &amp; Logs <span id="tab-events-count" class="count">0</span></button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: ROUTES -->
+    <section id="panel-routes" class="panel active">
+      <div class="toolbar">
+        <input id="route-search" type="search" placeholder="Search by path, id, name, or tag..." />
+        <div class="chips" id="layer-chips">
+          <button class="chip active" data-layer="">All</button>
+          <button class="chip" data-layer="default">default</button>
+          <button class="chip" data-layer="scenario">scenario</button>
+          <button class="chip" data-layer="overridden">overridden</button>
+          <button class="chip" data-layer="runtime">runtime</button>
+        </div>
+        <div class="chips" id="mode-chips">
+          <button class="chip active" data-mode="">Any mode</button>
+          <button class="chip" data-mode="mock">mock</button>
+          <button class="chip" data-mode="proxy">proxy</button>
+          <button class="chip" data-mode="off">off</button>
+        </div>
+      </div>
+      <div id="routes-list" class="routes-list"></div>
+    </section>
+
+    <!-- TAB 2: SCENARIOS -->
+    <section id="panel-scenarios" class="panel">
+      <div class="toolbar">
+        <div class="hint">Activate a scenario globally or scope per request with <code>X-Mock-Scenario: &lt;name&gt;</code>.</div>
+        <button id="btn-save-scenario" class="btn btn-primary btn-sm">Save Runtime Overrides as Scenario</button>
+      </div>
+      <div id="scenarios-grid" class="scenarios-grid"></div>
+    </section>
+
+    <!-- TAB 3: INSPECTOR & LOGS -->
+    <section id="panel-inspector" class="panel">
+      <div class="toolbar">
+        <div class="chips" id="event-type-chips">
+          <button class="chip active" data-etype="">All</button>
+          <button class="chip" data-etype="traffic">Traffic</button>
+          <button class="chip" data-etype="audit">Audit</button>
+        </div>
+        <input id="event-search" type="search" placeholder="Filter by path, route, action, or trace_id..." />
+        <select id="event-status-filter">
+          <option value="">Any status</option>
+          <option value="2xx">2xx</option>
+          <option value="4xx">4xx</option>
+          <option value="5xx">5xx</option>
+        </select>
+        <button id="btn-pause-feed" class="btn btn-sm">Pause</button>
+        <button id="btn-clear-events" class="btn btn-sm btn-danger">Clear</button>
+      </div>
+      <div class="inspector-split">
+        <div id="events-feed" class="events-feed"></div>
+        <div id="event-detail" class="event-detail">
+          <div class="empty-state">Select a traffic or audit event to inspect headers, body, OTEL trace IDs, and chain timeline.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ROUTE EDITOR DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden">
+    <aside class="drawer">
+      <div class="drawer-header">
+        <div>
+          <h2 id="drawer-title">Edit Route</h2>
+          <div id="drawer-subtitle" class="muted"></div>
+        </div>
+        <div class="drawer-actions">
+          <button id="btn-view-original" class="btn btn-sm hidden">View Default</button>
+          <button id="btn-save-route" class="btn btn-primary btn-sm">Apply to Runtime</button>
+          <button id="btn-close-drawer" class="btn btn-sm">Close</button>
+        </div>
+      </div>
+
+      <div id="editor-error" class="alert-error hidden"></div>
+
+      <div class="subtabs">
+        <button class="subtab active" data-subtab="form">Form</button>
+        <button class="subtab" data-subtab="markdown">Raw Markdown</button>
+        <button class="subtab" data-subtab="flow">Visual Flow Preview</button>
+      </div>
+
+      <div class="drawer-body">
+        <!-- SUBTAB: FORM -->
+        <div id="subpanel-form" class="subpanel active">
+          <div class="form-grid">
+            <label>ID <input id="f-id" type="text" placeholder="payments-create" /></label>
+            <label>Name <input id="f-name" type="text" placeholder="Create payment" /></label>
+            <label>Mode
+              <select id="f-mode">
+                <option value="mock">mock</option>
+                <option value="proxy">proxy</option>
+                <option value="off">off</option>
+              </select>
+            </label>
+            <label>Priority <input id="f-priority" type="number" value="0" /></label>
+            <label>Times (0=∞) <input id="f-times" type="number" min="0" value="0" /></label>
+            <label>TTL <input id="f-ttl" type="text" placeholder="e.g. 30m" /></label>
+            <label class="span-2">Tags (comma separated) <input id="f-tags" type="text" placeholder="payments, webhooks" /></label>
+          </div>
+
+          <h3>Match</h3>
+          <div class="form-grid">
+            <label>Method
+              <select id="f-method">
+                <option>GET</option><option>POST</option><option>PUT</option>
+                <option>PATCH</option><option>DELETE</option><option>HEAD</option>
+                <option>OPTIONS</option><option>ANY</option>
+              </select>
+            </label>
+            <label class="span-2">Path <input id="f-path" type="text" placeholder="/v1/payments/:merchantId" /></label>
+            <label class="span-3">Conditional <code>when</code> <input id="f-when" type="text" placeholder='req.body.amount > 10000 && req.headers["x-tenant"] == "store-a"' /></label>
+            <label class="span-3">Match Headers (JSON object) <textarea id="f-match-headers" rows="2" placeholder='{"x-api-key": "*"}'></textarea></label>
+          </div>
+
+          <h3>Proxy (used when mode=proxy or bypass)</h3>
+          <div class="form-grid">
+            <label class="span-2">Target URL <input id="f-proxy-target" type="text" placeholder="https://api-dev.example.local" /></label>
+            <label>Strip Prefix <input id="f-proxy-strip" type="text" placeholder="/legacy" /></label>
+            <label class="span-2">Rewrite Path <input id="f-proxy-rewrite" type="text" placeholder="/v2/items/{{req.params.id}}" /></label>
+            <label class="checkbox-label"><input id="f-proxy-preserve" type="checkbox" /> Preserve Host</label>
+          </div>
+
+          <h3>Response</h3>
+          <div class="form-grid">
+            <label>Status <input id="f-status" type="number" value="200" /></label>
+            <label>Delay <input id="f-delay" type="text" placeholder="100ms or 100ms..400ms" /></label>
+            <label>Body Type
+              <select id="f-body-type">
+                <option value="json">json</option>
+                <option value="text">text</option>
+                <option value="xml">xml</option>
+                <option value="html">html</option>
+                <option value="raw">raw</option>
+              </select>
+            </label>
+            <label class="span-3">Response Headers (JSON object) <textarea id="f-resp-headers" rows="2" placeholder='{"content-type": "application/json"}'></textarea></label>
+            <label class="span-3">
+              <span class="label-row">
+                <span>Response Body</span>
+                <button type="button" id="btn-format-json" class="btn btn-xs">Format JSON</button>
+              </span>
+              <textarea id="f-resp-body" rows="8" class="mono"></textarea>
+            </label>
+          </div>
+
+          <div class="section-header">
+            <h3>Chain (Async Webhooks)</h3>
+            <button type="button" id="btn-add-step" class="btn btn-sm">+ Add Step</button>
+          </div>
+          <div id="chain-steps-editor" class="chain-editor"></div>
+        </div>
+
+        <!-- SUBTAB: RAW MARKDOWN -->
+        <div id="subpanel-markdown" class="subpanel">
+          <textarea id="f-markdown" class="mono markdown-editor" rows="28" placeholder="---&#10;id: my-route&#10;match:&#10;  method: GET&#10;  path: /health&#10;---"></textarea>
+        </div>
+
+        <!-- SUBTAB: VISUAL FLOW -->
+        <div id="subpanel-flow" class="subpanel">
+          <div id="flow-diagram" class="flow-diagram"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

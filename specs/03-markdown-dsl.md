@@ -29,11 +29,13 @@ Every `.md` file consists of up to **4 zones**, in order:
 ```text
 Document   := Frontmatter
               Description?
+              RequestSection?
               ResponseSection?
               ChainSection?
 
 Frontmatter     := "---\n" YAMLContent "---\n"
-Description     := Free-form Markdown text before the first reserved section ("## Response" or "## Chain")
+Description     := Free-form Markdown text before the first reserved section ("## Request", "## Response", or "## Chain")
+RequestSection  := "## Request" "\n" YamlBlock                     # optional (planned for Phase 3)
 ResponseSection := "## Response" "\n" (YamlBlock)? (PayloadBlock)?
 ChainSection    := "## Chain" "\n" StepSection+
 StepSection     := "### " StepTitle "\n" YamlBlock (PayloadBlock)?
@@ -42,8 +44,8 @@ StepSection     := "### " StepTitle "\n" YamlBlock (PayloadBlock)?
 ### Structural Parsing Rules
 1. **Mandatory Frontmatter**: the file **must** begin on line 1 with `---`, followed by valid YAML, closed by `---`.
 2. **Reserved Level-2 Headings (`##`)**:
-   - Only `## Response` and `## Chain` carry executable semantics (matched *case-insensitively*, ignoring surrounding whitespace).
-   - Any other Markdown content or headings outside `## Response` and `## Chain` are treated as **human documentation** and stored in `route.description` (displayed in the Web UI).
+   - Only `## Request` (Phase 3), `## Response`, and `## Chain` carry executable semantics (matched *case-insensitively*, ignoring surrounding whitespace).
+   - Any other Markdown content or headings outside those reserved sections are treated as **human documentation** and stored in `route.description` (displayed in the Web UI).
 3. **Fenced Code Blocks**:
    - Delimited by 3 or more backticks (```` ``` ````) or tildes (`~~~`). If a payload itself contains ```` ``` ````, wrap it in 4 backticks (````` ```` `````).
    - Inside `## Response`:
@@ -133,6 +135,42 @@ Used when `mode: proxy` or when a request carries the bypass header (`X-Mock-Byp
 | `timeout` | `duration` | `"15s"` | Upstream request timeout. |
 | `set_headers` | `map[string]string` | `{}` | Headers added/overwritten before forwarding (supports `{{...}}`). |
 | `drop_headers` | `[]string` | `[]` | Headers removed before forwarding (case-insensitive). |
+
+---
+
+## 3.5 `## Request` Section Reference — Contract Validation (Planned: Phase 3)
+
+An optional `## Request` section declares expected field types, numeric/length ranges, enums, and formats for incoming `headers`, `query`, and JSON `body` fields. This maps 1-to-1 to OpenAPI 3.x / Redoc schemas so specs can be imported automatically and contracts enforced at runtime.
+
+```yaml
+validate: strict          # strict (return 400/422) | warn (log + flag in Inspector) | off (docs only)
+error_status: 422         # HTTP status on strict violation (default: 400)
+headers:
+  x-api-key: { type: string, required: true, min_length: 8 }
+query:
+  currency: { type: string, enum: [USD, BRL, EUR], default: USD }
+body:
+  amount: { type: integer, required: true, min: 1, max: 1000000 }
+  currency: { type: string, required: true, enum: [USD, BRL, EUR] }
+  payment_method: { type: string, enum: [CARD, PIX, BOLETO] }
+  customer.email: { type: string, format: email }
+  callback_url: { type: string, format: uri }
+  items: { type: array, min_items: 1, max_items: 50 }
+```
+
+### Supported Field Constraints
+
+| Keyword | Applies To | Description |
+| --- | --- | --- |
+| `type` | All | `string`, `integer`, `number`, `boolean`, `array`, `object` |
+| `required` | All | Fails validation when field is absent (`default: false`) |
+| `nullable` | All | Permits explicit JSON `null` (`default: false`) |
+| `enum` | All | Allowed set of literal values |
+| `min` / `max` | `integer`, `number` | Inclusive numeric bounds |
+| `min_length` / `max_length` | `string` | Inclusive character length bounds |
+| `pattern` | `string` | Go RE2 regular expression |
+| `format` | `string` | `uuid`, `email`, `uri`, `date`, `date-time` |
+| `min_items` / `max_items` | `array` | Inclusive array length bounds |
 
 ---
 

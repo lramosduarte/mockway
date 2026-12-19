@@ -43,7 +43,7 @@ headers:
 ```yaml
 id: auth
 delay: 500ms
-when: req.body.callback_url != ""
+when: req.body.callback_url != nil && req.body.callback_url != ""
 method: POST
 url: "{{env.APP_BASE_URL}}/oauth/token"
 timeout: 5s

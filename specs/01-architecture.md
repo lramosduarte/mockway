@@ -225,13 +225,13 @@ EXPOSE 8080
 ## 7. Incremental Roadmap
 
 ### Phase 1 — Core MVP (`v0.1`)
-- [ ] `internal/domain`, `internal/parser` (`.md` + `_config.yaml`), and `mockway validate` / `mockway list`.
-- [ ] `internal/template` (variables, helpers, JSON-aware mode) + `internal/expr` (safe boolean `when`).
-- [ ] `internal/store` + `internal/matcher` (layers, tie-breaking, `times`, `ttl`, global & per-request scenarios).
-- [ ] `internal/proxy` (per-route, header bypass, global fallback) + `internal/server` (Data Plane).
-- [ ] `internal/chain` (sequential steps, delays, `when`, retries, `bearer`/`basic`/`api-key`/`hmac-sha256`/`preset`).
-- [ ] `internal/logging` (`slog` + `trace_id`/`span_id` + redaction) + `internal/telemetry` (OTEL W3C TraceContext/Baggage + optional OTLP) + `internal/inspector` (ring buffer, SSE, audit, optional JSONL).
-- [ ] `internal/admin` (complete Admin API) + `internal/ui` (embedded Web UI with Routes, Form/Markdown Editor, Visual Flow Diagram, Scenarios, and Live Inspector).
+- [x] `internal/domain`, `internal/parser` (`.md` + `_config.yaml`), and `mockway validate` / `mockway list`.
+- [x] `internal/template` (variables, helpers, JSON-aware mode) + `internal/expr` (safe boolean `when`).
+- [x] `internal/store` + `internal/matcher` (layers, tie-breaking, `times`, `ttl`, global & per-request scenarios).
+- [x] `internal/proxy` (per-route, header bypass, global fallback) + `internal/server` (Data Plane).
+- [x] `internal/chain` (sequential steps, delays, `when`, retries, `bearer`/`basic`/`api-key`/`hmac-sha256`/`preset`).
+- [x] `internal/logging` (`slog` + `trace_id`/`span_id` + redaction) + `internal/telemetry` (OTEL W3C TraceContext/Baggage + optional OTLP) + `internal/inspector` (ring buffer, SSE, audit, optional JSONL).
+- [x] `internal/admin` (complete Admin API) + `internal/ui` (embedded Web UI with Routes, Form/Markdown Editor, Visual Flow Diagram, Scenarios, and Live Inspector).
 
 ### Phase 2 — Ergonomics & Shared Environments (`v0.2`)
 - [ ] `internal/watcher` (`--watch` local hot-reload).
@@ -239,7 +239,9 @@ EXPOSE 8080
 - [ ] Zip/bundle Markdown export for full scenarios.
 - [ ] Partial chain replay (starting from a specific step).
 
-### Phase 3 — Optional Extensions (`v0.3`)
+### Phase 3 — Contract Validation, OpenAPI/Redoc & Extensions (`v0.3`)
+- [ ] `## Request` contract validation (`type`, `required`, `min`/`max`, `min_length`/`max_length`, `enum`, `format`, `pattern`) with `strict`, `warn`, and `off` runtime modes.
+- [ ] OpenAPI 3.x & Redoc importer (`mockway import openapi` / `mockway import redoc`) generating `default/` `.md` routes (including `## Request` schemas and `## Response` examples) and optional error `scenarios/`.
+- [ ] OpenAPI 3.1 exporter (`mockway export openapi`) generating specs directly from `mocks/` for Redoc/Swagger viewing.
 - [ ] Optional SQLite persistence for runtime state (`--state-db`).
-- [ ] OpenAPI / HAR importer to scaffold initial `.md` files.
 - [ ] Mocked SSE / WebSocket endpoints on the Data Plane.
