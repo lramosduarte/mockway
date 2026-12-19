@@ -1,12 +1,17 @@
 package admin
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +27,10 @@ import (
 	"github.com/lramosduarte/mockway/internal/telemetry"
 )
 
-const Version = "0.1.0"
+const (
+	Version         = "0.2.0"
+	adminCookieName = "mockway_admin_token"
+)
 
 // ReloadFunc reloads mocks from disk and swaps the store snapshot.
 type ReloadFunc func() (*parser.LoadedMocks, error)
@@ -31,6 +39,7 @@ type ReloadFunc func() (*parser.LoadedMocks, error)
 type API struct {
 	prefix      string
 	mocksDir    string
+	adminToken  string
 	startedAt   time.Time
 	shutdownCtx context.Context
 	store       *store.Store
@@ -39,6 +48,11 @@ type API struct {
 	log         *logging.Logger
 	tel         *telemetry.Provider
 	reloadFn    ReloadFunc
+}
+
+// SetAdminToken configures an optional bearer/cookie token protecting all Admin API endpoints.
+func (a *API) SetAdminToken(token string) {
+	a.adminToken = strings.TrimSpace(token)
 }
 
 // New creates a new Admin API handler mounted at prefix.
@@ -90,6 +104,23 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = "/"
 	}
 
+	// Auth login/logout endpoints are handled before enforcing the admin token gate.
+	switch {
+	case path == "/auth/login" && r.Method == http.MethodPost:
+		a.handleAuthLogin(w, r)
+		return
+	case path == "/auth/logout" && r.Method == http.MethodPost:
+		a.handleAuthLogout(w, r)
+		return
+	}
+
+	allowQueryToken := path == "/events/stream" && r.Method == http.MethodGet
+	if !a.isAuthorized(r, allowQueryToken) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid admin token", nil)
+		return
+	}
+
 	switch {
 	case path == "/status" && r.Method == http.MethodGet:
 		a.handleStatus(w, r)
@@ -122,6 +153,7 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"version":         Version,
 		"uptime_seconds":  int64(time.Since(a.startedAt).Seconds()),
 		"mocks_dir":       a.mocksDir,
+		"auth_enabled":    a.adminToken != "",
 		"active_scenario": active,
 		"routes":          counts,
 		"scenarios_count": len(scenarios),
@@ -507,22 +539,7 @@ func (a *API) dispatchScenarios(w http.ResponseWriter, r *http.Request, path str
 		writeJSON(w, http.StatusOK, map[string]any{"active": name})
 	case strings.HasSuffix(rest, "/export") && r.Method == http.MethodGet:
 		name := strings.TrimSuffix(rest, "/export")
-		sc, ok := a.store.GetScenario(name)
-		if !ok {
-			writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scenario %q not found", name), nil)
-			return
-		}
-		files := map[string]string{}
-		for _, rt := range sc.Routes {
-			md, err := parser.SerializeMarkdown(rt)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
-				return
-			}
-			fname := strings.ReplaceAll(rt.ID, "/", "-") + ".md"
-			files[fname] = md
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"scenario": sc.Name, "files": files})
+		a.handleExportScenario(w, r, name)
 	default:
 		name := rest
 		switch r.Method {
@@ -838,15 +855,53 @@ func (a *API) dispatchChains(w http.ResponseWriter, r *http.Request, path string
 			writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("route %q not found", oldRun.RouteID), nil)
 			return
 		}
-		newRun := a.chain.Dispatch(r.Context(), oldRun.EventID, rt, oldRun.TriggerReq, oldRun.TriggerRes, oldRun.ID)
-		a.audit(r, "chain.replayed", newRun.ID, fmt.Sprintf("Replayed chain %s for route %q", oldRun.ID, rt.ID),
-			map[string]any{"replayed_from": oldRun.ID, "route_id": rt.ID})
-		writeJSON(w, http.StatusAccepted, map[string]any{
+
+		var body struct {
+			FromStep      string `json:"from_step"`
+			FromStepIndex int    `json:"from_step_index"`
+			SkipDelay     bool   `json:"skip_delay"`
+		}
+		if err := decodeJSONOptional(r.Body, &body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+			return
+		}
+
+		newRun, err := a.chain.DispatchReplay(r.Context(), oldRun, rt, chain.ReplayOptions{
+			FromStep:      body.FromStep,
+			FromStepIndex: body.FromStepIndex,
+			SkipDelay:     body.SkipDelay,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "validation_error", err.Error(), nil)
+			return
+		}
+
+		summary := fmt.Sprintf("Replayed chain %s for route %q", oldRun.ID, rt.ID)
+		if newRun.ReplayedFromStep != "" {
+			summary = fmt.Sprintf("Partially replayed chain %s from step %q for route %q", oldRun.ID, newRun.ReplayedFromStep, rt.ID)
+		}
+		auditDetails := map[string]any{
+			"replayed_from": oldRun.ID,
+			"route_id":      rt.ID,
+		}
+		if newRun.ReplayedFromStep != "" {
+			auditDetails["replayed_from_step"] = newRun.ReplayedFromStep
+		}
+		if body.SkipDelay {
+			auditDetails["skip_delay"] = true
+		}
+		a.audit(r, "chain.replayed", newRun.ID, summary, auditDetails)
+
+		resp := map[string]any{
 			"chain_run_id":  newRun.ID,
 			"replayed_from": oldRun.ID,
 			"route_id":      rt.ID,
 			"status":        newRun.Status,
-		})
+		}
+		if newRun.ReplayedFromStep != "" {
+			resp["replayed_from_step"] = newRun.ReplayedFromStep
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -1067,4 +1122,256 @@ func writeError(w http.ResponseWriter, status int, code, msg string, details any
 		errObj["details"] = details
 	}
 	writeJSON(w, status, map[string]any{"error": errObj})
+}
+
+// --- Auth & Scenario Bundle Export ---
+
+func (a *API) isAuthorized(r *http.Request, allowQueryToken bool) bool {
+	if a.adminToken == "" {
+		return true
+	}
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); authz != "" {
+		if len(authz) > 7 && strings.EqualFold(authz[:7], "bearer ") {
+			if constantTimeEqual(strings.TrimSpace(authz[7:]), a.adminToken) {
+				return true
+			}
+		}
+	}
+	if tok := strings.TrimSpace(r.Header.Get("X-Admin-Token")); tok != "" {
+		if constantTimeEqual(tok, a.adminToken) {
+			return true
+		}
+	}
+	if c, err := r.Cookie(adminCookieName); err == nil && c.Value != "" {
+		if constantTimeEqual(c.Value, a.adminToken) {
+			return true
+		}
+	}
+	if allowQueryToken {
+		if qTok := strings.TrimSpace(r.URL.Query().Get("token")); qTok != "" {
+			if constantTimeEqual(qTok, a.adminToken) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func constantTimeEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func (a *API) adminCookiePath() string {
+	if a.prefix == "" {
+		return "/"
+	}
+	return a.prefix
+}
+
+func (a *API) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if a.adminToken == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "auth_enabled": false})
+		return
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := decodeJSON(r.Body, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+	if !constantTimeEqual(strings.TrimSpace(body.Token), a.adminToken) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid admin token", nil)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminCookieName,
+		Value:    a.adminToken,
+		Path:     a.adminCookiePath(),
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "auth_enabled": true})
+}
+
+func (a *API) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminCookieName,
+		Value:    "",
+		Path:     a.adminCookiePath(),
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "auth_enabled": a.adminToken != ""})
+}
+
+func (a *API) handleExportScenario(w http.ResponseWriter, r *http.Request, name string) {
+	sc, ok := a.store.GetScenario(name)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scenario %q not found", name), nil)
+		return
+	}
+
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	wantZip := format == "zip" || (format == "" && strings.Contains(accept, "application/zip"))
+
+	if format != "" && format != "json" && format != "zip" {
+		writeError(w, http.StatusBadRequest, "validation_error", "unsupported export format (expected json or zip)", nil)
+		return
+	}
+
+	type exportedFile struct {
+		relPath string
+		content string
+		modTime time.Time
+	}
+
+	used := map[string]int{}
+	entries := make([]exportedFile, 0, len(sc.Routes))
+	for _, rt := range sc.Routes {
+		md, err := parser.SerializeMarkdown(rt)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+			return
+		}
+		rel := scenarioRouteRelPath(sc.Name, rt)
+		rel = deduplicateRelPath(rel, used)
+		mt := rt.UpdatedAt
+		if mt.IsZero() {
+			mt = time.Now().UTC()
+		}
+		entries = append(entries, exportedFile{relPath: rel, content: md, modTime: mt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].relPath < entries[j].relPath
+	})
+
+	if !wantZip {
+		files := make(map[string]string, len(entries))
+		for _, e := range entries {
+			files[e.relPath] = e.content
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"scenario": sc.Name, "files": files})
+		return
+	}
+
+	safeScenario := sanitizePathSegment(sc.Name)
+	if safeScenario == "" {
+		safeScenario = "scenario"
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := &zip.FileHeader{
+			Name:     "scenarios/" + safeScenario + "/" + e.relPath,
+			Method:   zip.Deflate,
+			Modified: e.modTime.UTC(),
+		}
+		fw, err := zw.CreateHeader(hdr)
+		if err != nil {
+			_ = zw.Close()
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+			return
+		}
+		if _, err := fw.Write([]byte(e.content)); err != nil {
+			_ = zw.Close()
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+			return
+		}
+	}
+	if err := zw.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.zip"`, safeScenario))
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func scenarioRouteRelPath(scenarioName string, rt *domain.Route) string {
+	// If this route originated from scenarios/<scenarioName>/..., preserve its clean relative subpath.
+	if sf := filepath.ToSlash(strings.TrimSpace(rt.SourceFile)); sf != "" {
+		prefix := "scenarios/" + scenarioName + "/"
+		if strings.HasPrefix(sf, prefix) {
+			trimmed := strings.TrimPrefix(sf, prefix)
+			if clean := sanitizeRelPath(trimmed); clean != "" {
+				return clean
+			}
+		}
+	}
+	base := sanitizePathSegment(strings.ReplaceAll(rt.ID, "/", "-"))
+	if base == "" {
+		base = "route"
+	}
+	return base + ".md"
+}
+
+func sanitizeRelPath(p string) string {
+	parts := strings.Split(filepath.ToSlash(p), "/")
+	clean := make([]string, 0, len(parts))
+	for _, part := range parts {
+		seg := sanitizePathSegment(part)
+		if seg == "" {
+			continue
+		}
+		clean = append(clean, seg)
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	out := strings.Join(clean, "/")
+	if !strings.HasSuffix(strings.ToLower(out), ".md") {
+		out += ".md"
+	}
+	return out
+}
+
+func sanitizePathSegment(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || s == ".." {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), ".-")
+	if out == "" || out == "." || out == ".." {
+		return ""
+	}
+	return out
+}
+
+func deduplicateRelPath(rel string, used map[string]int) string {
+	if used[rel] == 0 {
+		used[rel] = 1
+		return rel
+	}
+	ext := filepath.Ext(rel)
+	base := strings.TrimSuffix(rel, ext)
+	for n := used[rel] + 1; ; n++ {
+		cand := fmt.Sprintf("%s-%d%s", base, n, ext)
+		if used[cand] == 0 {
+			used[rel] = n
+			used[cand] = 1
+			return cand
+		}
+	}
 }

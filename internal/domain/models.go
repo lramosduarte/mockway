@@ -220,6 +220,7 @@ func DefaultConfig() Config {
 				"cookie",
 				"set-cookie",
 				"x-api-key",
+				"x-admin-token",
 			},
 		},
 		Telemetry: TelemetryConfig{
@@ -292,10 +293,11 @@ type ChainRun struct {
 	SpanID       string         `json:"span_id,omitempty"`
 	RouteID      string         `json:"route_id"`
 	Status       string         `json:"status"` // running|succeeded|failed|cancelled
-	StartedAt    time.Time      `json:"started_at"`
-	FinishedAt   *time.Time     `json:"finished_at,omitempty"`
-	ReplayedFrom string         `json:"replayed_from,omitempty"`
-	Steps        []StepRun      `json:"steps"`
+	StartedAt        time.Time      `json:"started_at"`
+	FinishedAt       *time.Time     `json:"finished_at,omitempty"`
+	ReplayedFrom     string         `json:"replayed_from,omitempty"`
+	ReplayedFromStep string         `json:"replayed_from_step,omitempty"`
+	Steps            []StepRun      `json:"steps"`
 	TriggerReq   map[string]any `json:"-"`
 	TriggerRes   map[string]any `json:"-"`
 }

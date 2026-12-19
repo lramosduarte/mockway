@@ -34,6 +34,21 @@
 | `409` | `conflict` | Invalid state transition (e.g., attempting to delete a disk scenario) |
 | `500` | `internal_error` | Unexpected internal error |
 
+### Authentication (`--admin-token` / `MOCKWAY_ADMIN_TOKEN`)
+When `--admin-token` is non-empty, all Admin API endpoints require authentication (validated in constant time) via any of:
+1. `Authorization: Bearer <token>` header (recommended for API/CI clients)
+2. `X-Admin-Token: <token>` header
+3. `HttpOnly; SameSite=Strict` session cookie (`mockway_admin_token`), obtained via `POST /_admin/auth/login` (used automatically by the embedded Web UI, SSE stream, and browser `.zip` downloads)
+4. Query parameter `?token=<token>` on `GET /_admin/events/stream` (for non-cookie SSE clients)
+
+Unauthenticated requests receive `401 Unauthorized` with `WWW-Authenticate: Bearer` and the standard `unauthorized` error envelope.
+
+#### `POST /_admin/auth/login`
+Validates `{"token": "..."}` against the configured admin token and sets an `HttpOnly; SameSite=Strict` cookie scoped to the Admin API prefix. Returns `200 OK` (`{"authenticated": true}`) or `401 Unauthorized`.
+
+#### `POST /_admin/auth/logout`
+Clears the `mockway_admin_token` cookie and returns `200 OK` (`{"authenticated": false}`).
+
 ---
 
 ## 2. Status, Configuration, and Global Controls
@@ -44,9 +59,10 @@ Returns an operational summary of the running server.
 **Response `200 OK`:**
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "uptime_seconds": 1432,
   "mocks_dir": "./examples/mocks",
+  "auth_enabled": false,
   "active_scenario": "",
   "routes": {
     "default": 4,
@@ -315,7 +331,10 @@ Deactivates the global scenario (returns to `default`). Returns `200 OK`.
 Deletes a runtime scenario (`source: "runtime"`). Returns `409 Conflict` for disk scenarios.
 
 ### `GET /_admin/scenarios/:name/export`
-Exports all routes in the scenario as Markdown (`{"scenario": "...", "files": {"create-payment.md": "---\n..."}}`).
+Exports all routes in the scenario as Markdown.
+
+- **Default (`format=json` or omitted):** returns JSON (`{"scenario": "...", "files": {"create-payment.md": "---\n..."}}`).
+- **ZIP bundle (`?format=zip` or `Accept: application/zip`):** returns `Content-Type: application/zip` with `Content-Disposition: attachment; filename="<name>.zip"` containing `scenarios/<name>/<file>.md` files ready to extract directly into a repository `mocks/` folder.
 
 ---
 
@@ -370,4 +389,27 @@ Converts a captured `traffic` event (Record → Mock) into a new Runtime mock ro
 Returns the full state and step-by-step history of a `ChainRun`.
 
 ### `POST /_admin/chains/:runId/replay`
-Replays a prior `ChainRun` using its original captured `req` and `res` context. Returns `202 Accepted` with the new `chain_run_id`.
+Replays a prior `ChainRun` using its original captured `req` and `res` context. Supports both full replay (empty body) and partial replay starting from a specific step (reusing prior step outputs from `:runId`).
+
+**Request (optional):**
+```json
+{
+  "from_step": "notify",
+  "from_step_index": 2,
+  "skip_delay": false
+}
+```
+- `from_step`: step `id` (or 1-based index string) to start from.
+- `from_step_index`: 1-based step index to start from (alternative to `from_step`).
+- `skip_delay`: when `true`, skips configured delays on replayed steps.
+
+**Response `202 Accepted`:**
+```json
+{
+  "chain_run_id": "chn_01JXYZ9C00112233",
+  "replayed_from": "chn_01JXYZ9A5Z6Y7X8W",
+  "replayed_from_step": "notify",
+  "route_id": "payments-create",
+  "status": "running"
+}
+```

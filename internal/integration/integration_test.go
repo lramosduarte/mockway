@@ -1,11 +1,13 @@
 package integration
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	"github.com/lramosduarte/mockway/internal/store"
 	"github.com/lramosduarte/mockway/internal/telemetry"
 	"github.com/lramosduarte/mockway/internal/ui"
+	"github.com/lramosduarte/mockway/internal/watcher"
 )
 
 type testStack struct {
@@ -436,5 +439,343 @@ func TestGracefulShutdownWithActiveSSE(t *testing.T) {
 
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("graceful shutdown took too long with active SSE: %v", elapsed)
+	}
+}
+
+func TestPhase2AdminTokenAuthAndSinglePort(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := domain.DefaultConfig()
+	tel, _ := telemetry.Init(ctx, cfg.Telemetry)
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+	ins, _ := inspector.New(50, 1024, "")
+	defer func() { _ = ins.Close() }()
+
+	rt := &domain.Route{
+		ID:       "health",
+		Mode:     domain.ModeMock,
+		Match:    domain.MatchConfig{Method: "GET", Path: "/health"},
+		Response: domain.ResponseSpec{Status: 200, BodyType: "json", Body: `{"ok":true}`},
+	}
+	st := store.New(cfg, []*domain.Route{rt}, nil)
+	ch := chain.New(ctx, 10, tel, nil, ins, st.Config)
+	dp := server.NewDataPlane(st, ch, ins, nil, tel)
+
+	prefix := "/_mockway"
+	apiPrefix := prefix + "/api"
+	adm := admin.New(ctx, apiPrefix, "", st, ch, ins, nil, tel, nil)
+	adm.SetAdminToken("qa-secret-token")
+	uiH := ui.Handler(prefix, apiPrefix)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, apiPrefix+"/") || r.URL.Path == apiPrefix {
+			adm.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
+			uiH.ServeHTTP(w, r)
+			return
+		}
+		dp.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	// 1. Data Plane remains publicly accessible for mock traffic
+	resp, err := http.Get(srv.URL + "/health")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("Data Plane /health failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Web UI shell loads without auth so the browser can render the login modal
+	uiResp, err := http.Get(srv.URL + "/_mockway/")
+	if err != nil || uiResp.StatusCode != http.StatusOK {
+		t.Fatalf("UI /_mockway/ failed: status=%v err=%v", uiResp.StatusCode, err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if !strings.Contains(string(uiBody), `content="/_mockway/api"`) {
+		t.Fatalf("expected single-port api base injected in UI HTML")
+	}
+
+	// 3. Admin API rejects unauthenticated calls
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	unauthResp, err := client.Get(srv.URL + "/_mockway/api/status")
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got status=%v err=%v", unauthResp.StatusCode, err)
+	}
+	_ = unauthResp.Body.Close()
+
+	// 4. Login via cookie jar -> subsequent API calls succeed
+	loginResp, err := client.Post(srv.URL+"/_mockway/api/auth/login", "application/json", strings.NewReader(`{"token":"qa-secret-token"}`))
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: status=%v err=%v", loginResp.StatusCode, err)
+	}
+	_ = loginResp.Body.Close()
+
+	authResp, err := client.Get(srv.URL + "/_mockway/api/status")
+	if err != nil || authResp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated /status failed: status=%v err=%v", authResp.StatusCode, err)
+	}
+	_ = authResp.Body.Close()
+
+	// 5. Logout revokes cookie session
+	logoutResp, err := client.Post(srv.URL+"/_mockway/api/auth/logout", "application/json", nil)
+	if err != nil || logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout failed: status=%v err=%v", logoutResp.StatusCode, err)
+	}
+	_ = logoutResp.Body.Close()
+
+	afterLogout, err := client.Get(srv.URL + "/_mockway/api/status")
+	if err != nil || afterLogout.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got status=%v err=%v", afterLogout.StatusCode, err)
+	}
+	_ = afterLogout.Body.Close()
+}
+
+func TestPhase2ScenarioZIPRoundTrip(t *testing.T) {
+	ts := newTestStack(t)
+	defer ts.cleanup()
+
+	// Create a runtime route and snapshot it into a runtime scenario
+	createReq := `{
+		"id": "promo-discount",
+		"name": "Promo discount override",
+		"mode": "mock",
+		"match": { "method": "GET", "path": "/v1/discounts/:code" },
+		"response": { "status": 200, "body": { "percent": 50 } }
+	}`
+	resp, err := http.Post(ts.adminSrv.URL+"/_admin/routes", "application/json", strings.NewReader(createReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create runtime route failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	scResp, err := http.Post(ts.adminSrv.URL+"/_admin/scenarios", "application/json",
+		strings.NewReader(`{"name":"black-friday","from_runtime":true}`))
+	if err != nil || scResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create runtime scenario failed: status=%v err=%v", scResp.StatusCode, err)
+	}
+	_ = scResp.Body.Close()
+
+	// Export scenario as ZIP bundle
+	zipResp, err := http.Get(ts.adminSrv.URL + "/_admin/scenarios/black-friday/export?format=zip")
+	if err != nil || zipResp.StatusCode != http.StatusOK {
+		t.Fatalf("ZIP export failed: status=%v err=%v", zipResp.StatusCode, err)
+	}
+	zipBytes, _ := io.ReadAll(zipResp.Body)
+	_ = zipResp.Body.Close()
+
+	// Extract ZIP into a fresh mocks directory and verify parser.LoadDirectory loads it with zero errors!
+	extractDir := t.TempDir()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("invalid zip archive: %v", err)
+	}
+	for _, f := range zr.File {
+		dest := filepath.Join(extractDir, filepath.FromSlash(f.Name))
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if err := os.WriteFile(dest, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	loaded, err := parser.LoadDirectory(extractDir)
+	if err != nil {
+		t.Fatalf("LoadDirectory(extracted zip): %v", err)
+	}
+	if loaded.Result.HasErrors() {
+		t.Fatalf("extracted zip failed validation: %+v", loaded.Result.Errors)
+	}
+	sc, ok := loaded.Scenarios["black-friday"]
+	if !ok || len(sc.Routes) != 1 || sc.Routes[0].ID != "promo-discount" {
+		t.Fatalf("unexpected reloaded scenario from zip: ok=%v sc=%+v", ok, sc)
+	}
+}
+
+func TestPhase2PartialChainReplayEndToEnd(t *testing.T) {
+	var mu sync.Mutex
+	authHits := 0
+	webhookHits := 0
+	failWebhook := true
+	var gotAuth string
+
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path == "/oauth/token" {
+			authHits++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"tok_once_999"}`))
+			return
+		}
+		webhookHits++
+		gotAuth = r.Header.Get("Authorization")
+		if failWebhook {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"down"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer receiver.Close()
+
+	t.Setenv("APP_BASE_URL", receiver.URL)
+	t.Setenv("WEBHOOK_CLIENT_ID", "cid")
+	t.Setenv("WEBHOOK_CLIENT_SECRET", "csec")
+
+	ts := newTestStack(t)
+	defer ts.cleanup()
+
+	// 1. Trigger Data Plane mock -> step 1 (auth) succeeds, step 2 (notify) fails
+	req, _ := http.NewRequest(http.MethodPost, ts.dataSrv.URL+"/v1/payments/m-partial",
+		strings.NewReader(`{"amount":5000,"callback_url":"`+receiver.URL+`/cb"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Api-Key", "dev-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /v1/payments failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	eventID := resp.Header.Get("X-Mockway-Event-Id")
+	_ = resp.Body.Close()
+
+	if !ts.chainEng.Wait(5 * time.Second) {
+		t.Fatal("initial chain did not finish")
+	}
+
+	ev, ok := ts.ins.GetEvent(eventID)
+	if !ok || ev.ChainRun == nil || ev.ChainRun.Status != "failed" {
+		t.Fatalf("expected failed initial chain run on event %s: %+v", eventID, ev)
+	}
+	firstChainID := ev.ChainRun.ID
+
+	// 2. Fix webhook receiver and partially replay from step "notify" with skip_delay=true
+	mu.Lock()
+	failWebhook = false
+	mu.Unlock()
+
+	replayResp, err := http.Post(ts.adminSrv.URL+"/_admin/chains/"+firstChainID+"/replay",
+		"application/json", strings.NewReader(`{"from_step":"notify","skip_delay":true}`))
+	if err != nil || replayResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("partial replay failed: status=%v err=%v", replayResp.StatusCode, err)
+	}
+	var replayOut map[string]any
+	_ = json.NewDecoder(replayResp.Body).Decode(&replayOut)
+	_ = replayResp.Body.Close()
+
+	if !ts.chainEng.Wait(3 * time.Second) {
+		t.Fatal("replayed chain did not finish")
+	}
+
+	newChainID, _ := replayOut["chain_run_id"].(string)
+	runResp, err := http.Get(ts.adminSrv.URL + "/_admin/chains/" + newChainID)
+	if err != nil || runResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET replayed chain failed: %v", err)
+	}
+	var replayed domain.ChainRun
+	_ = json.NewDecoder(runResp.Body).Decode(&replayed)
+	_ = runResp.Body.Close()
+
+	if replayed.Status != "succeeded" {
+		t.Fatalf("replayed status = %q, want succeeded", replayed.Status)
+	}
+	if replayed.Steps[0].Status != "reused" || replayed.Steps[1].Status != "succeeded" {
+		t.Fatalf("unexpected step statuses: %+v", replayed.Steps)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if authHits != 1 {
+		t.Fatalf("expected /oauth/token to be called once, got %d", authHits)
+	}
+	if gotAuth != "Bearer tok_once_999" {
+		t.Fatalf("replayed webhook Authorization = %q, want Bearer tok_once_999", gotAuth)
+	}
+}
+
+func TestPhase2WatcherHotReload(t *testing.T) {
+	mocksDir := t.TempDir()
+	defDir := filepath.Join(mocksDir, "default")
+	if err := os.MkdirAll(defDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	routeFile := filepath.Join(defDir, "hello.md")
+	writeRoute := func(msg string) {
+		md := "---\nid: hello\nmatch:\n  method: GET\n  path: /hello\n---\n\n## Response\n```json\n{\"msg\":\"" + msg + "\"}\n```\n"
+		if err := os.WriteFile(routeFile, []byte(md), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRoute("v1")
+
+	loaded, err := parser.LoadDirectory(mocksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := loaded.Config
+	tel, _ := telemetry.Init(ctx, cfg.Telemetry)
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+	ins, _ := inspector.New(50, 1024, "")
+	defer func() { _ = ins.Close() }()
+	st := store.New(cfg, loaded.Defaults, loaded.Scenarios)
+	ch := chain.New(ctx, 10, tel, nil, ins, st.Config)
+	dp := server.NewDataPlane(st, ch, ins, nil, tel)
+	srv := httptest.NewServer(dp)
+	defer srv.Close()
+
+	reloadedCh := make(chan struct{}, 4)
+	watcher.WatchWithOptions(ctx, mocksDir, watcher.Options{
+		Interval: 25 * time.Millisecond,
+		Debounce: 40 * time.Millisecond,
+	}, func(_ watcher.ChangeSet) {
+		fresh, err := parser.LoadDirectory(mocksDir)
+		if err == nil && !fresh.Result.HasErrors() {
+			st.SwapDiskSnapshot(fresh.Config, fresh.Defaults, fresh.Scenarios)
+			reloadedCh <- struct{}{}
+		}
+	})
+
+	// Initial request serves v1
+	r1, err := http.Get(srv.URL + "/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if !strings.Contains(string(b1), `"v1"`) {
+		t.Fatalf("expected v1, got %s", b1)
+	}
+
+	// Edit file on disk -> watcher hot-reloads automatically
+	writeRoute("v2")
+	select {
+	case <-reloadedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for hot-reload")
+	}
+
+	r2, err := http.Get(srv.URL + "/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if !strings.Contains(string(b2), `"v2"`) {
+		t.Fatalf("expected v2 after hot-reload, got %s", b2)
 	}
 }

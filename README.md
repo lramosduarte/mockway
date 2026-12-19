@@ -2,7 +2,7 @@
 
 A single-binary **Go** runtime HTTP mock server with **Markdown-defined defaults & scenarios**, **async webhook chains**, **selective reverse proxy/bypass**, **OpenTelemetry tracing**, and an **embedded browser Web UI** — controllable via **Admin API** or directly from your browser.
 
-> **Status:** Phase 1 MVP (`v0.1`) implemented — see [`specs/README.md`](./specs/README.md) and [`docs/usage.md`](./docs/usage.md).
+> **Status:** Phase 2 (`v0.2`) implemented — see [`specs/README.md`](./specs/README.md) and [`docs/usage.md`](./docs/usage.md).
 
 ## Key Features
 

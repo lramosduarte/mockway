@@ -1,0 +1,318 @@
+package admin
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lramosduarte/mockway/internal/chain"
+	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/inspector"
+	"github.com/lramosduarte/mockway/internal/parser"
+	"github.com/lramosduarte/mockway/internal/store"
+	"github.com/lramosduarte/mockway/internal/telemetry"
+)
+
+func newTestAPI(t *testing.T, token string, routes []*domain.Route, scenarios map[string]*domain.Scenario) (*API, *inspector.Inspector, *chain.Engine, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := domain.DefaultConfig()
+	tel, err := telemetry.Init(ctx, cfg.Telemetry)
+	if err != nil {
+		t.Fatalf("telemetry.Init: %v", err)
+	}
+	ins, err := inspector.New(100, 10240, "")
+	if err != nil {
+		t.Fatalf("inspector.New: %v", err)
+	}
+	st := store.New(cfg, routes, scenarios)
+	ch := chain.New(ctx, 20, tel, nil, ins, st.Config)
+	adm := New(ctx, "/_admin", "", st, ch, ins, nil, tel, nil)
+	if token != "" {
+		adm.SetAdminToken(token)
+	}
+	return adm, ins, ch, func() {
+		cancel()
+		ch.Wait(2 * time.Second)
+		_ = ins.Close()
+		_ = tel.Shutdown(context.Background())
+	}
+}
+
+func TestAdminTokenAuth(t *testing.T) {
+	adm, _, _, cleanup := newTestAPI(t, "s3cr3t-token", nil, nil)
+	defer cleanup()
+
+	// 1. Missing token -> 401
+	rec := httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/status", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token: got %d, want 401", rec.Code)
+	}
+	if rec.Header().Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("expected WWW-Authenticate: Bearer, got %q", rec.Header().Get("WWW-Authenticate"))
+	}
+
+	// 2. Wrong Bearer token -> 401
+	req := httptest.NewRequest(http.MethodGet, "/_admin/status", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong bearer: got %d, want 401", rec.Code)
+	}
+
+	// 3. Query param token must NOT work on regular endpoints
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/status?token=s3cr3t-token", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("query token on /status: got %d, want 401", rec.Code)
+	}
+
+	// 4. Valid Bearer token -> 200 with auth_enabled: true
+	req = httptest.NewRequest(http.MethodGet, "/_admin/status", nil)
+	req.Header.Set("Authorization", "Bearer s3cr3t-token")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid bearer: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var statusPayload map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &statusPayload)
+	if statusPayload["auth_enabled"] != true {
+		t.Fatalf("expected auth_enabled=true, got %v", statusPayload["auth_enabled"])
+	}
+
+	// 5. Valid X-Admin-Token header -> 200
+	req = httptest.NewRequest(http.MethodGet, "/_admin/routes", nil)
+	req.Header.Set("X-Admin-Token", "s3cr3t-token")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid X-Admin-Token: got %d, want 200", rec.Code)
+	}
+
+	// 6. Login with bad token -> 401
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/auth/login", strings.NewReader(`{"token":"nope"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login: got %d, want 401", rec.Code)
+	}
+
+	// 7. Login with valid token -> 200 + HttpOnly cookie -> cookie authorizes /status
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/auth/login", strings.NewReader(`{"token":"s3cr3t-token"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("good login: got %d, want 200", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != adminCookieName || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict admin cookie, got %+v", cookies)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/_admin/status", nil)
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cookie auth: got %d, want 200", rec.Code)
+	}
+
+	// 8. Logout clears cookie
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/auth/logout", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout: got %d, want 200", rec.Code)
+	}
+	cleared := rec.Result().Cookies()
+	if len(cleared) == 0 || cleared[0].MaxAge >= 0 {
+		t.Fatalf("expected expired cookie on logout, got %+v", cleared)
+	}
+
+	// 9. SSE stream accepts ?token= for non-cookie clients
+	srv := httptest.NewServer(adm)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/_admin/events/stream?token=s3cr3t-token")
+	if err != nil {
+		t.Fatalf("SSE with query token: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestScenarioExportZIPAndJSON(t *testing.T) {
+	sc := &domain.Scenario{
+		Name:   "fraud-review",
+		Source: "disk",
+		Routes: []*domain.Route{
+			{
+				ID:         "payments-create",
+				Name:       "Create payment (fraud review)",
+				Mode:       domain.ModeMock,
+				SourceFile: "scenarios/fraud-review/payments/create.md",
+				Match:      domain.MatchConfig{Method: "POST", Path: "/v1/payments"},
+				Response:   domain.ResponseSpec{Status: 202, BodyType: "json", Body: `{"status":"FRAUD_REVIEW"}`},
+			},
+			{
+				ID:       "payments/get",
+				Name:     "Get payment (fraud review)",
+				Mode:     domain.ModeMock,
+				Match:    domain.MatchConfig{Method: "GET", Path: "/v1/payments/:id"},
+				Response: domain.ResponseSpec{Status: 200, BodyType: "json", Body: `{"status":"FRAUD_REVIEW"}`},
+			},
+		},
+	}
+
+	adm, _, _, cleanup := newTestAPI(t, "", nil, map[string]*domain.Scenario{"fraud-review": sc})
+	defer cleanup()
+
+	// 1. Default JSON export remains backward compatible
+	rec := httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/scenarios/fraud-review/export", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("JSON export: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var jsonOut struct {
+		Scenario string            `json:"scenario"`
+		Files    map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("unmarshal JSON export: %v", err)
+	}
+	if jsonOut.Scenario != "fraud-review" || len(jsonOut.Files) != 2 {
+		t.Fatalf("unexpected JSON export: %+v", jsonOut)
+	}
+
+	// 2. ZIP export via ?format=zip
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/scenarios/fraud-review/export?format=zip", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ZIP export: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("Content-Type = %q, want application/zip", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, `filename="fraud-review.zip"`) {
+		t.Fatalf("Content-Disposition = %q", cd)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	if len(zr.File) != 2 {
+		t.Fatalf("expected 2 zip entries, got %d", len(zr.File))
+	}
+
+	gotEntries := map[string]string{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", f.Name, err)
+		}
+		raw, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		gotEntries[f.Name] = string(raw)
+
+		// Each exported .md file must parse back cleanly with parser.ParseMarkdown!
+		parsed, err := parser.ParseMarkdown(raw, "fallback")
+		if err != nil {
+			t.Fatalf("ParseMarkdown(%s): %v", f.Name, err)
+		}
+		if parsed.Match.Path == "" {
+			t.Fatalf("parsed route from %s has empty path", f.Name)
+		}
+	}
+
+	if _, ok := gotEntries["scenarios/fraud-review/payments/create.md"]; !ok {
+		t.Fatalf("missing scenarios/fraud-review/payments/create.md in zip: %v", gotEntries)
+	}
+	if _, ok := gotEntries["scenarios/fraud-review/payments-get.md"]; !ok {
+		t.Fatalf("missing scenarios/fraud-review/payments-get.md in zip: %v", gotEntries)
+	}
+
+	// 3. Accept: application/zip also returns ZIP
+	req := httptest.NewRequest(http.MethodGet, "/_admin/scenarios/fraud-review/export", nil)
+	req.Header.Set("Accept", "application/zip")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("Accept zip failed: status=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// 4. Unsupported format -> 400
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/scenarios/fraud-review/export?format=tar", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported format: got %d, want 400", rec.Code)
+	}
+}
+
+func TestPartialChainReplayEndpoint(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/step1" {
+			_, _ = w.Write([]byte(`{"tok":"abc"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+
+	rt := &domain.Route{
+		ID:       "chain-rt",
+		Mode:     domain.ModeMock,
+		Match:    domain.MatchConfig{Method: "POST", Path: "/pay"},
+		Response: domain.ResponseSpec{Status: 202, BodyType: "json", Body: `{}`},
+		Chain: []domain.ChainStep{
+			{ID: "auth", Method: "POST", URL: target.URL + "/step1"},
+			{ID: "notify", Method: "POST", URL: target.URL + "/step2", Auth: &domain.AuthConfig{Type: "bearer", Token: "{{steps.auth.body.tok}}"}},
+		},
+	}
+
+	adm, ins, ch, cleanup := newTestAPI(t, "", []*domain.Route{rt}, nil)
+	defer cleanup()
+
+	first := ch.Dispatch(context.Background(), "evt_1", rt, map[string]any{}, map[string]any{"status": 202}, "")
+	if !ch.Wait(2 * time.Second) {
+		t.Fatal("first run timed out")
+	}
+
+	// 1. Invalid step -> 400 validation_error
+	rec := httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/chains/"+first.ID+"/replay", strings.NewReader(`{"from_step":"nope"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid from_step: got %d, want 400", rec.Code)
+	}
+
+	// 2. Partial replay from "notify" -> 202 with replayed_from_step
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/chains/"+first.ID+"/replay", strings.NewReader(`{"from_step":"notify","skip_delay":true}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("partial replay: got %d, want 202 (%s)", rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &payload)
+	if payload["replayed_from_step"] != "notify" {
+		t.Fatalf("expected replayed_from_step=notify, got %+v", payload)
+	}
+	newID, _ := payload["chain_run_id"].(string)
+	if !ch.Wait(2 * time.Second) {
+		t.Fatal("partial replay timed out")
+	}
+
+	got, ok := ins.GetChainRun(newID)
+	if !ok || got.Status != "succeeded" || got.Steps[0].Status != "reused" || got.Steps[1].Status != "succeeded" {
+		t.Fatalf("unexpected replayed run: ok=%v run=%+v", ok, got)
+	}
+}

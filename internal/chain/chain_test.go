@@ -162,3 +162,182 @@ func TestChainConditionalBranchingAuthHMACAndOTEL(t *testing.T) {
 		t.Fatalf("HMAC = %q, want %q", gotHMAC, wantSig)
 	}
 }
+
+func TestResolveStartStep(t *testing.T) {
+	steps := []domain.ChainStep{
+		{ID: "auth"},
+		{ID: "notify"},
+		{ID: ""}, // effective ID "3"
+	}
+
+	cases := []struct {
+		name    string
+		opts    ReplayOptions
+		wantIdx int
+		wantID  string
+		wantErr bool
+	}{
+		{name: "default full replay", opts: ReplayOptions{}, wantIdx: 0, wantID: "auth"},
+		{name: "by step id", opts: ReplayOptions{FromStep: "notify"}, wantIdx: 1, wantID: "notify"},
+		{name: "by numeric string", opts: ReplayOptions{FromStep: "3"}, wantIdx: 2, wantID: "3"},
+		{name: "by 1-based index", opts: ReplayOptions{FromStepIndex: 2}, wantIdx: 1, wantID: "notify"},
+		{name: "matching both", opts: ReplayOptions{FromStep: "notify", FromStepIndex: 2}, wantIdx: 1, wantID: "notify"},
+		{name: "conflicting both", opts: ReplayOptions{FromStep: "auth", FromStepIndex: 2}, wantErr: true},
+		{name: "unknown id", opts: ReplayOptions{FromStep: "missing"}, wantErr: true},
+		{name: "index out of range", opts: ReplayOptions{FromStepIndex: 9}, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, id, err := ResolveStartStep(steps, tc.opts)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got idx=%d id=%q", idx, id)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if idx != tc.wantIdx || id != tc.wantID {
+				t.Fatalf("got (%d, %q), want (%d, %q)", idx, id, tc.wantIdx, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestPartialChainReplayReusesPriorStepOutputsAndSkipsDelay(t *testing.T) {
+	var mu sync.Mutex
+	authCalls := 0
+	webhookCalls := 0
+	failWebhook := true
+	var lastAuthHeader, lastBody string
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/oauth/token":
+			authCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"tok_reused_42"}`))
+		case "/webhook":
+			webhookCalls++
+			lastAuthHeader = r.Header.Get("Authorization")
+			lastBody = string(body)
+			if failWebhook {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":"downstream_down"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer target.Close()
+
+	cfg := domain.DefaultConfig()
+	prov, _ := telemetry.Init(context.Background(), cfg.Telemetry)
+	defer func() { _ = prov.Shutdown(context.Background()) }()
+	ins, _ := inspector.New(50, 10240, "")
+	defer func() { _ = ins.Close() }()
+
+	eng := New(context.Background(), 10, prov, nil, ins, func() domain.Config { return cfg })
+
+	route := &domain.Route{
+		ID: "payments-create",
+		Chain: []domain.ChainStep{
+			{
+				ID:     "auth",
+				Name:   "Get Token",
+				Method: "POST",
+				URL:    target.URL + "/oauth/token",
+			},
+			{
+				ID:       "notify",
+				Name:     "Send Webhook",
+				Delay:    "2s", // will be skipped when SkipDelay: true
+				When:     "steps.auth.status == 200",
+				Method:   "POST",
+				URL:      target.URL + "/webhook",
+				Auth:     &domain.AuthConfig{Type: "bearer", Token: "{{steps.auth.body.access_token}}"},
+				BodyType: "json",
+				Body:     `{"payment_id":"{{res.body.payment_id}}"}`,
+			},
+		},
+	}
+
+	// 1. Initial run: auth succeeds, notify fails with 502 (use SkipDelay=false on initial run -> override delay temporarily via route copy)
+	initialRoute := domain.CloneRoute(route)
+	initialRoute.Chain[1].Delay = "5ms"
+	firstRun := eng.Dispatch(
+		context.Background(),
+		"evt_partial",
+		initialRoute,
+		map[string]any{"body": map[string]any{"amount": 500}},
+		map[string]any{"status": 202, "body": map[string]any{"payment_id": "pay_partial_1"}},
+		"",
+	)
+	if !eng.Wait(3 * time.Second) {
+		t.Fatal("initial run timed out")
+	}
+
+	storedFirst, ok := ins.GetChainRun(firstRun.ID)
+	if !ok || storedFirst.Status != "failed" {
+		t.Fatalf("expected failed initial run, got ok=%v status=%q", ok, storedFirst.Status)
+	}
+
+	// Fix downstream receiver and partially replay from step "notify" with SkipDelay=true!
+	mu.Lock()
+	failWebhook = false
+	mu.Unlock()
+
+	start := time.Now()
+	replayRun, err := eng.DispatchReplay(context.Background(), storedFirst, route, ReplayOptions{
+		FromStep:  "notify",
+		SkipDelay: true,
+	})
+	if err != nil {
+		t.Fatalf("DispatchReplay: %v", err)
+	}
+	if !eng.Wait(3 * time.Second) {
+		t.Fatal("partial replay timed out")
+	}
+	elapsed := time.Since(start)
+	if elapsed >= time.Second {
+		t.Fatalf("expected SkipDelay to bypass 2s delay, took %v", elapsed)
+	}
+
+	storedReplay, ok := ins.GetChainRun(replayRun.ID)
+	if !ok {
+		t.Fatal("replayed run not found in inspector")
+	}
+	if storedReplay.Status != "succeeded" {
+		t.Fatalf("replay status = %q, want succeeded (steps=%+v)", storedReplay.Status, storedReplay.Steps)
+	}
+	if storedReplay.ReplayedFrom != firstRun.ID || storedReplay.ReplayedFromStep != "notify" {
+		t.Fatalf("unexpected replay metadata: from=%q step=%q", storedReplay.ReplayedFrom, storedReplay.ReplayedFromStep)
+	}
+	if storedReplay.Steps[0].Status != "reused" {
+		t.Fatalf("step 1 status = %q, want reused", storedReplay.Steps[0].Status)
+	}
+	if storedReplay.Steps[1].Status != "succeeded" {
+		t.Fatalf("step 2 status = %q, want succeeded", storedReplay.Steps[1].Status)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if authCalls != 1 {
+		t.Fatalf("auth endpoint called %d times, want 1 (should NOT re-run on partial replay)", authCalls)
+	}
+	if webhookCalls != 2 {
+		t.Fatalf("webhook endpoint called %d times, want 2", webhookCalls)
+	}
+	if lastAuthHeader != "Bearer tok_reused_42" {
+		t.Fatalf("replayed webhook auth = %q, want Bearer tok_reused_42", lastAuthHeader)
+	}
+	if lastBody != `{"payment_id":"pay_partial_1"}` {
+		t.Fatalf("replayed webhook body = %q", lastBody)
+	}
+}

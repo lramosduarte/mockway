@@ -32,6 +32,7 @@ Three primary tabs (**`Routes`**, **`Scenarios`**, **`Inspector & Logs`**) benea
 - **Global Fallback Proxy**: quick `ON/OFF` switch + editable target URL (`PATCH /_admin/config/fallback-proxy`).
 - **Runtime Counter + Reset**: displays count of active runtime routes/overrides and resets back to repo defaults (`POST /_admin/runtime/reset`, with confirmation).
 - **Reload `.md`**: calls `POST /_admin/reload` and surfaces success toast or per-file validation errors.
+- **Admin Token Authentication (when `--admin-token` is enabled)**: if the Admin API returns `401 unauthorized`, the UI displays a login modal that authenticates via `POST /_admin/auth/login` (setting an `HttpOnly` cookie used automatically by fetch, SSE, and `.zip` downloads) and shows a **Sign Out** button in the topbar.
 
 ---
 
@@ -132,7 +133,7 @@ Rendered directly in the browser using lightweight **inline SVG/HTML** (no heavy
   - Summary list of routes overridden or added by the scenario.
   - **"Activate Globally"** (or **"Deactivate"**) button.
   - Copyable header snippet: `X-Mock-Scenario: <name>` for per-request isolation.
-  - **"Export `.md`"** and (for runtime scenarios) **"Delete"**.
+  - **"Download `.zip`"** (`GET /_admin/scenarios/:name/export?format=zip`), **"Copy `.md`"** (`GET /_admin/scenarios/:name/export`), and (for runtime scenarios) **"Delete"**.
 - Top-right CTA: **"Save current overrides as Scenario"** (`POST /_admin/scenarios` with `from_runtime: true`).
 
 ---
@@ -152,7 +153,7 @@ For `traffic` events:
 - **Sub-tabs**:
   1. **Request**: method, full URL, headers, and pretty-printed JSON body with Copy button.
   2. **Response**: status, headers, pretty-printed body, and visual badge if `truncated: true`.
-  3. **Chain Timeline** (when `chain_run_id` is present): live step-by-step view showing status (`waiting_delay`, `running`, `succeeded`, `failed`, `skipped`), `span_id`, delay, attempts, latency, expandable request/response payloads, and **"Replay Chain"** button (`POST /_admin/chains/:runId/replay`).
+  3. **Chain Timeline** (when `chain_run_id` is present): live step-by-step view showing status (`reused`, `waiting_delay`, `running`, `succeeded`, `failed`, `skipped`), `span_id`, delay, attempts, latency, expandable request/response payloads, **"Replay Chain"** button (`POST /_admin/chains/:runId/replay`), and per-step **"Replay from here"** button (`{"from_step": "<step_id>"}`).
 
 For `audit` events:
 - Displays `timestamp`, `trace_id`, `action`, `actor`, `target_id`, `summary`, and full `details` JSON.

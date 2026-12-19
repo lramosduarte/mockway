@@ -114,6 +114,7 @@ textarea { width: 100%; resize: vertical; }
 .badge-runtime { background: rgba(167,139,250,.15); color: var(--purple); border-color: rgba(167,139,250,.35); }
 .badge-proxy { background: rgba(56,189,248,.15); color: #38bdf8; border-color: rgba(56,189,248,.35); }
 .badge-audit { background: rgba(167,139,250,.2); color: var(--purple); }
+.badge-reused { background: rgba(139,149,171,.18); color: #b8c2d8; border-color: rgba(139,149,171,.4); }
 
 .method {
   display: inline-block;
@@ -450,3 +451,26 @@ textarea { width: 100%; resize: vertical; }
   font-size: 12px;
   z-index: 60;
 }
+
+/* Auth Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .75);
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.modal-card {
+  width: min(420px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+}
+.modal-card h2 { margin: 0 0 8px; font-size: 16px; }
+.modal-form { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.modal-form label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }

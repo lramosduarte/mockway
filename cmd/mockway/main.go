@@ -159,6 +159,7 @@ func runServe(args []string) error {
 	adminPort := fs.Int("admin-port", envInt("MOCKWAY_ADMIN_PORT", 4001), "Control Plane port (ignored with --single-port)")
 	singlePort := fs.Bool("single-port", envBool("MOCKWAY_SINGLE_PORT", false), "Serve Data Plane and Control Plane on one port")
 	adminPrefix := fs.String("admin-prefix", envStr("MOCKWAY_ADMIN_PREFIX", "/_mockway"), "Control Plane prefix in --single-port mode")
+	adminToken := fs.String("admin-token", envStr("MOCKWAY_ADMIN_TOKEN", ""), "Optional bearer token to protect the Admin API and UI")
 	scenario := fs.String("scenario", envStr("MOCKWAY_SCENARIO", ""), "Initial global scenario to activate")
 	fallbackProxy := fs.String("fallback-proxy", envStr("MOCKWAY_FALLBACK_PROXY", ""), "Global fallback proxy target URL")
 	watchFiles := fs.Bool("watch", envBool("MOCKWAY_WATCH", false), "Watch mocks directory for changes")
@@ -277,14 +278,60 @@ func runServe(args []string) error {
 	}
 
 	if *watchFiles && *mocksDir != "" {
-		watcher.Watch(rootCtx, *mocksDir, time.Second, func() {
+		watcher.WatchWithOptions(rootCtx, *mocksDir, watcher.Options{
+			Interval: 400 * time.Millisecond,
+			Debounce: 150 * time.Millisecond,
+		}, func(cs watcher.ChangeSet) {
+			changed := cs.Files()
 			fresh, err := reloadFn()
 			if err != nil {
-				lg.Slog().Error("hot-reload failed (keeping previous snapshot)", "component", "loader", "error", err.Error())
+				lg.Slog().Error("hot-reload failed (keeping previous snapshot)",
+					"component", "loader",
+					"changed_files", changed,
+					"error", err.Error(),
+				)
+				ev := &domain.AuditEvent{
+					ID:        domain.NewID("aud"),
+					Type:      "audit",
+					Timestamp: time.Now().UTC(),
+					Action:    "mocks.reload_failed",
+					TargetID:  "disk",
+					Actor:     "watcher",
+					Summary:   fmt.Sprintf("Hot-reload failed: %v", err),
+					Details:   map[string]any{"source": "watch", "changed_files": changed, "error": err.Error()},
+				}
+				ins.RecordAudit(ev)
+				lg.LogAudit(rootCtx, ev)
 				return
 			}
-			lg.Slog().Info("hot-reloaded mocks from disk", "component", "loader",
-				"default_routes", len(fresh.Defaults), "scenarios_count", len(fresh.Scenarios))
+			scNames := make([]string, 0, len(fresh.Scenarios))
+			for name := range fresh.Scenarios {
+				scNames = append(scNames, name)
+			}
+			sort.Strings(scNames)
+			lg.Slog().Info("hot-reloaded mocks from disk",
+				"component", "loader",
+				"changed_files", changed,
+				"default_routes", len(fresh.Defaults),
+				"scenarios_count", len(fresh.Scenarios),
+			)
+			ev := &domain.AuditEvent{
+				ID:        domain.NewID("aud"),
+				Type:      "audit",
+				Timestamp: time.Now().UTC(),
+				Action:    "mocks.reloaded",
+				TargetID:  "disk",
+				Actor:     "watcher",
+				Summary:   fmt.Sprintf("Hot-reloaded %d default routes and %d scenarios (%d file(s) changed)", len(fresh.Defaults), len(fresh.Scenarios), len(changed)),
+				Details: map[string]any{
+					"source":         "watch",
+					"changed_files":  changed,
+					"default_routes": len(fresh.Defaults),
+					"scenarios":      scNames,
+				},
+			}
+			ins.RecordAudit(ev)
+			lg.LogAudit(rootCtx, ev)
 		})
 	}
 
@@ -298,6 +345,7 @@ func runServe(args []string) error {
 		prefix := "/" + strings.Trim(*adminPrefix, "/")
 		apiPrefix := prefix + "/api"
 		adm := admin.New(rootCtx, apiPrefix, *mocksDir, st, chainEng, ins, lg, tel, reloadFn)
+		adm.SetAdminToken(*adminToken)
 		uiHandler := ui.Handler(prefix, apiPrefix)
 
 		rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,6 +363,7 @@ func runServe(args []string) error {
 		adminAddr = dataAddr + prefix
 	} else {
 		adm := admin.New(rootCtx, "/_admin", *mocksDir, st, chainEng, ins, lg, tel, reloadFn)
+		adm.SetAdminToken(*adminToken)
 		uiHandler := ui.Handler("", "/_admin")
 		adminMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/_admin") {
@@ -339,6 +388,7 @@ func runServe(args []string) error {
 		"mocks_dir", *mocksDir,
 		"default_routes", len(loaded.Defaults),
 		"scenarios_count", len(loaded.Scenarios),
+		"admin_auth_enabled", strings.TrimSpace(*adminToken) != "",
 		"otel_enabled", tel.OTLPEnabled(),
 	)
 

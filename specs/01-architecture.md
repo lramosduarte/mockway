@@ -173,7 +173,7 @@ mockway list --mocks ./mocks [--format table|json]
 | `--admin-port` | `MOCKWAY_ADMIN_PORT` | `4001` | Control Plane port (ignored when `--single-port` is enabled) |
 | `--single-port` | `MOCKWAY_SINGLE_PORT` | `false` | Serve Data Plane + Web UI/Admin API on a single port |
 | `--admin-prefix` | `MOCKWAY_ADMIN_PREFIX` | `/_mockway` | UI/Admin API URL prefix in single-port mode |
-| `--admin-token` | `MOCKWAY_ADMIN_TOKEN` | `""` | Optional bearer token to protect the Admin API (Phase 2) |
+| `--admin-token` | `MOCKWAY_ADMIN_TOKEN` | `""` | Optional bearer/cookie token to protect the Admin API & Web UI |
 | `--scenario` | `MOCKWAY_SCENARIO` | `""` | Global scenario activated at boot |
 | `--fallback-proxy` | `MOCKWAY_FALLBACK_PROXY` | `""` | Enables and sets global fallback proxy URL (overrides `_config.yaml`) |
 | `--watch` | `MOCKWAY_WATCH` | `false` | Watch `.md` files and hot-reload changes automatically |
@@ -234,10 +234,10 @@ EXPOSE 8080
 - [x] `internal/admin` (complete Admin API) + `internal/ui` (embedded Web UI with Routes, Form/Markdown Editor, Visual Flow Diagram, Scenarios, and Live Inspector).
 
 ### Phase 2 — Ergonomics & Shared Environments (`v0.2`)
-- [ ] `internal/watcher` (`--watch` local hot-reload).
-- [ ] Optional Admin API/UI authentication (`--admin-token`).
-- [ ] Zip/bundle Markdown export for full scenarios.
-- [ ] Partial chain replay (starting from a specific step).
+- [x] `internal/watcher` (`--watch` local hot-reload).
+- [x] Optional Admin API/UI authentication (`--admin-token`).
+- [x] Zip/bundle Markdown export for full scenarios.
+- [x] Partial chain replay (starting from a specific step).
 
 ### Phase 3 — Contract Validation, OpenAPI/Redoc & Extensions (`v0.3`)
 - [ ] `## Request` contract validation (`type`, `required`, `min`/`max`, `min_length`/`max_length`, `enum`, `format`, `pattern`) with `strict`, `warn`, and `off` runtime modes.

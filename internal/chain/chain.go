@@ -69,7 +69,70 @@ func New(
 	}
 }
 
-// Dispatch starts an asynchronous ChainRun and returns its initial snapshot immediately.
+// ReplayOptions configures full or partial replay of a previous ChainRun.
+type ReplayOptions struct {
+	FromStep      string
+	FromStepIndex int
+	SkipDelay     bool
+}
+
+// ResolveStartStep resolves opts to a 0-based start index and effective step ID in steps.
+func ResolveStartStep(steps []domain.ChainStep, opts ReplayOptions) (int, string, error) {
+	if len(steps) == 0 {
+		return 0, "", fmt.Errorf("route has no chain steps")
+	}
+
+	effectiveID := func(i int) string {
+		if steps[i].ID != "" {
+			return steps[i].ID
+		}
+		return strconv.Itoa(i + 1)
+	}
+
+	idxFromNum := -1
+	if opts.FromStepIndex != 0 {
+		if opts.FromStepIndex < 1 || opts.FromStepIndex > len(steps) {
+			return 0, "", fmt.Errorf("from_step_index %d out of range (1..%d)", opts.FromStepIndex, len(steps))
+		}
+		idxFromNum = opts.FromStepIndex - 1
+	}
+
+	idxFromID := -1
+	if raw := strings.TrimSpace(opts.FromStep); raw != "" {
+		for i := range steps {
+			if effectiveID(i) == raw {
+				idxFromID = i
+				break
+			}
+		}
+		if idxFromID == -1 {
+			if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= len(steps) {
+				idxFromID = n - 1
+			}
+		}
+		if idxFromID == -1 {
+			valid := make([]string, len(steps))
+			for i := range steps {
+				valid[i] = effectiveID(i)
+			}
+			return 0, "", fmt.Errorf("step %q not found in chain (valid steps: %s)", raw, strings.Join(valid, ", "))
+		}
+	}
+
+	if idxFromNum >= 0 && idxFromID >= 0 && idxFromNum != idxFromID {
+		return 0, "", fmt.Errorf("from_step %q (index %d) conflicts with from_step_index %d", opts.FromStep, idxFromID+1, opts.FromStepIndex)
+	}
+
+	startIdx := 0
+	if idxFromID >= 0 {
+		startIdx = idxFromID
+	} else if idxFromNum >= 0 {
+		startIdx = idxFromNum
+	}
+	return startIdx, effectiveID(startIdx), nil
+}
+
+// Dispatch starts an asynchronous ChainRun from step 1 and returns its initial snapshot immediately.
 func (e *Engine) Dispatch(
 	reqCtx context.Context,
 	eventID string,
@@ -77,6 +140,64 @@ func (e *Engine) Dispatch(
 	reqData map[string]any,
 	resData map[string]any,
 	replayedFrom string,
+) *domain.ChainRun {
+	return e.dispatchInternal(reqCtx, eventID, route, reqData, resData, replayedFrom, "", 0, nil, nil, false)
+}
+
+// DispatchReplay starts a full or partial replay of oldRun on route.
+// When starting past step 1, prior step outputs from oldRun are seeded into `steps.*`
+// and preserved in the new ChainRun with status "reused".
+func (e *Engine) DispatchReplay(
+	reqCtx context.Context,
+	oldRun *domain.ChainRun,
+	route *domain.Route,
+	opts ReplayOptions,
+) (*domain.ChainRun, error) {
+	if oldRun == nil {
+		return nil, fmt.Errorf("source chain run is required")
+	}
+	if route == nil {
+		return nil, fmt.Errorf("route is required")
+	}
+	startIdx, startStepID, err := ResolveStartStep(route.Chain, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	replayedFromStep := ""
+	if startIdx > 0 || strings.TrimSpace(opts.FromStep) != "" || opts.FromStepIndex > 0 {
+		replayedFromStep = startStepID
+	}
+
+	reusedSteps, seededResults := seedPriorSteps(oldRun, route.Chain, startIdx)
+	run := e.dispatchInternal(
+		reqCtx,
+		oldRun.EventID,
+		route,
+		oldRun.TriggerReq,
+		oldRun.TriggerRes,
+		oldRun.ID,
+		replayedFromStep,
+		startIdx,
+		reusedSteps,
+		seededResults,
+		opts.SkipDelay,
+	)
+	return run, nil
+}
+
+func (e *Engine) dispatchInternal(
+	reqCtx context.Context,
+	eventID string,
+	route *domain.Route,
+	reqData map[string]any,
+	resData map[string]any,
+	replayedFrom string,
+	replayedFromStep string,
+	startIdx int,
+	reusedSteps []domain.StepRun,
+	seededResults map[string]any,
+	skipDelay bool,
 ) *domain.ChainRun {
 	detached := telemetry.DetachWithTrace(e.shutdownCtx, reqCtx)
 	traceID, _ := telemetry.TraceIDs(detached)
@@ -91,6 +212,10 @@ func (e *Engine) Dispatch(
 		if name == "" {
 			name = id
 		}
+		if i < startIdx && i < len(reusedSteps) {
+			steps[i] = reusedSteps[i]
+			continue
+		}
 		steps[i] = domain.StepRun{
 			Index:  i + 1,
 			ID:     id,
@@ -100,23 +225,28 @@ func (e *Engine) Dispatch(
 	}
 
 	run := &domain.ChainRun{
-		ID:           domain.NewID("chn"),
-		Type:         "chain.run",
-		EventID:      eventID,
-		TraceID:      traceID,
-		RouteID:      route.ID,
-		Status:       "running",
-		StartedAt:    time.Now().UTC(),
-		ReplayedFrom: replayedFrom,
-		Steps:        steps,
-		TriggerReq:   reqData,
-		TriggerRes:   resData,
+		ID:               domain.NewID("chn"),
+		Type:             "chain.run",
+		EventID:          eventID,
+		TraceID:          traceID,
+		RouteID:          route.ID,
+		Status:           "running",
+		StartedAt:        time.Now().UTC(),
+		ReplayedFrom:     replayedFrom,
+		ReplayedFromStep: replayedFromStep,
+		Steps:            steps,
+		TriggerReq:       reqData,
+		TriggerRes:       resData,
 	}
 
 	routeCopy := domain.CloneRoute(route)
 	if e.ins != nil {
 		e.ins.UpsertChainRun(run, "chain.step")
 	}
+
+	// Return an immutable snapshot so callers never race with the background goroutine mutating run.
+	initialSnapshot := *run
+	initialSnapshot.Steps = append([]domain.StepRun(nil), run.Steps...)
 
 	e.wg.Add(1)
 	go func() {
@@ -133,10 +263,121 @@ func (e *Engine) Dispatch(
 			}
 			return
 		}
-		e.execute(detached, run, routeCopy)
+		e.execute(detached, run, routeCopy, startIdx, seededResults, skipDelay)
 	}()
 
-	return run
+	return &initialSnapshot
+}
+
+func seedPriorSteps(oldRun *domain.ChainRun, chainSteps []domain.ChainStep, startIdx int) ([]domain.StepRun, map[string]any) {
+	if startIdx <= 0 {
+		return nil, nil
+	}
+	reused := make([]domain.StepRun, startIdx)
+	results := make(map[string]any, startIdx*2)
+
+	for i := 0; i < startIdx; i++ {
+		stepID := chainSteps[i].ID
+		if stepID == "" {
+			stepID = strconv.Itoa(i + 1)
+		}
+		stepName := chainSteps[i].Name
+		if stepName == "" {
+			stepName = stepID
+		}
+		indexKey := strconv.Itoa(i + 1)
+
+		var prev *domain.StepRun
+		if i < len(oldRun.Steps) {
+			prev = &oldRun.Steps[i]
+		} else {
+			for j := range oldRun.Steps {
+				if oldRun.Steps[j].ID == stepID {
+					prev = &oldRun.Steps[j]
+					break
+				}
+			}
+		}
+
+		if prev == nil {
+			reused[i] = domain.StepRun{
+				Index:  i + 1,
+				ID:     stepID,
+				Name:   stepName,
+				Status: "reused",
+			}
+			emptyObj := map[string]any{
+				"status":   0,
+				"headers":  map[string]string{},
+				"body":     map[string]any{},
+				"body_raw": "",
+				"error":    "",
+				"skipped":  true,
+			}
+			results[indexKey] = emptyObj
+			results[stepID] = emptyObj
+			continue
+		}
+
+		cp := *prev
+		cp.Index = i + 1
+		cp.ID = stepID
+		cp.Name = stepName
+		cp.Status = "reused"
+		if prev.Request != nil {
+			rq := *prev.Request
+			cp.Request = &rq
+		}
+		if prev.Response != nil {
+			rs := *prev.Response
+			cp.Response = &rs
+		}
+		reused[i] = cp
+
+		var obj map[string]any
+		if prev.Status == "skipped" {
+			obj = map[string]any{
+				"status":   0,
+				"headers":  map[string]string{},
+				"body":     map[string]any{},
+				"body_raw": "",
+				"error":    "",
+				"skipped":  true,
+			}
+		} else {
+			respStatus := 0
+			respHeaders := map[string]string{}
+			respBodyRaw := ""
+			var decodedBody any = map[string]any{}
+			if prev.Response != nil {
+				respStatus = prev.Response.Status
+				for k, v := range prev.Response.Headers {
+					respHeaders[k] = v
+				}
+				respBodyRaw = prev.Response.Body
+				if strings.TrimSpace(respBodyRaw) != "" {
+					var parsed any
+					if json.Unmarshal([]byte(respBodyRaw), &parsed) == nil {
+						decodedBody = parsed
+					}
+				}
+			}
+			obj = map[string]any{
+				"status":   respStatus,
+				"headers":  respHeaders,
+				"body":     decodedBody,
+				"body_raw": respBodyRaw,
+				"error":    prev.Error,
+				"skipped":  false,
+			}
+		}
+		results[indexKey] = obj
+		results[stepID] = obj
+		if prev.ID != "" && prev.ID != stepID {
+			results[prev.ID] = obj
+		}
+	}
+	return reused, results
 }
 
 // Wait blocks until all running chains complete or timeout expires.
@@ -154,7 +395,7 @@ func (e *Engine) Wait(timeout time.Duration) bool {
 	}
 }
 
-func (e *Engine) execute(baseCtx context.Context, run *domain.ChainRun, route *domain.Route) {
+func (e *Engine) execute(baseCtx context.Context, run *domain.ChainRun, route *domain.Route, startIdx int, seededResults map[string]any, skipDelay bool) {
 	ctx, chainSpan := e.tel.Tracer().Start(baseCtx, "mockway.chain",
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(
@@ -176,10 +417,14 @@ func (e *Engine) execute(baseCtx context.Context, run *domain.ChainRun, route *d
 
 	envMap := currentEnvMap()
 	stepResults := map[string]any{}
+	for k, v := range seededResults {
+		stepResults[k] = v
+	}
 
 	finalStatus := "succeeded"
 
-	for i, step := range route.Chain {
+	for i := startIdx; i < len(route.Chain); i++ {
+		step := route.Chain[i]
 		if ctx.Err() != nil {
 			run.Steps[i].Status = "cancelled"
 			finalStatus = "cancelled"
@@ -219,7 +464,7 @@ func (e *Engine) execute(baseCtx context.Context, run *domain.ChainRun, route *d
 		}
 
 		// 2. Wait `delay`
-		if step.Delay != "" {
+		if step.Delay != "" && !skipDelay {
 			d, err := domain.SampleDuration(step.Delay)
 			if err == nil && d > 0 {
 				run.Steps[i].Status = "waiting_delay"

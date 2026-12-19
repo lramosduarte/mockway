@@ -14,19 +14,49 @@ const state = {
   editingOriginal: null,
   editingChain: [],
   activeSubtab: 'form',
+  sse: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+function showAuthModal(msg = '') {
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+  const badge = $('#sse-badge');
+  badge.textContent = 'Locked';
+  badge.className = 'pill pill-warn';
+  const errEl = $('#auth-error');
+  if (msg) {
+    errEl.textContent = msg;
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.classList.add('hidden');
+  }
+  $('#auth-backdrop').classList.remove('hidden');
+  setTimeout(() => $('#auth-token-input')?.focus(), 20);
+}
+
+function hideAuthModal() {
+  $('#auth-backdrop').classList.add('hidden');
+  $('#auth-error').classList.add('hidden');
+  $('#auth-token-input').value = '';
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(`${API_BASE}${path}`, opts);
+  const res = await fetch(`${API_BASE}${path}`, { credentials: 'same-origin', ...opts });
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   if (!res.ok) {
     const msg = data?.error?.message || (typeof data === 'string' ? data : res.statusText);
     const err = new Error(msg);
+    err.status = res.status;
     err.details = data?.error?.details;
+    if (res.status === 401 && path !== '/auth/login') {
+      showAuthModal();
+    }
     throw err;
   }
   return data;
@@ -92,6 +122,7 @@ function renderHeader() {
 
   const rtCount = (s.routes?.overridden || 0) + (s.routes?.runtime || 0);
   $('#runtime-badge').textContent = `${rtCount} runtime`;
+  $('#btn-logout').classList.toggle('hidden', !s.auth_enabled);
   $('#tab-routes-count').textContent = state.routes.length;
   $('#tab-scenarios-count').textContent = state.scenarios.length;
   $('#tab-events-count').textContent = state.events.length;
@@ -188,7 +219,8 @@ function renderScenarios() {
         ${sc.active
           ? '<button class="btn btn-sm" data-sc-act="deactivate">Deactivate</button>'
           : '<button class="btn btn-primary btn-sm" data-sc-act="activate">Activate Globally</button>'}
-        <button class="btn btn-sm" data-sc-act="export">Export .md</button>
+        <button class="btn btn-sm" data-sc-act="export-zip">Download .zip</button>
+        <button class="btn btn-sm" data-sc-act="export">Copy .md</button>
         ${sc.source === 'runtime' ? '<button class="btn btn-sm btn-danger" data-sc-act="delete">Delete</button>' : ''}
       </div>
     </div>
@@ -292,19 +324,32 @@ function renderEventDetail(id) {
     return;
   }
 
+  const stepBadgeClass = (status) => {
+    if (status === 'succeeded') return 'badge-scenario';
+    if (status === 'reused') return 'badge-reused';
+    if (status === 'skipped') return 'badge-default';
+    return 'badge-overridden';
+  };
+
+  const replayMeta = ev.chain_run?.replayed_from
+    ? `<div class="muted" style="margin-bottom:8px">Replayed from <code>${esc(ev.chain_run.replayed_from)}</code>${ev.chain_run.replayed_from_step ? ` starting at step <code>${esc(ev.chain_run.replayed_from_step)}</code>` : ''}</div>`
+    : '';
+
   const chainHtml = ev.chain_run ? `
     <div class="section-header">
       <h4>Chain Timeline (<code>${esc(ev.chain_run.id)}</code> · ${esc(ev.chain_run.status)})</h4>
       <button class="btn btn-xs btn-primary" data-replay-chain="${esc(ev.chain_run.id)}">Replay Chain</button>
     </div>
+    ${replayMeta}
     ${(ev.chain_run.steps || []).map((st) => `
       <div class="step-card">
         <div class="step-card-head">
           <span><strong>#${st.index} ${esc(st.name)}</strong> <code>(${esc(st.id)})</code></span>
           <span>
-            <span class="badge badge-${st.status === 'succeeded' ? 'scenario' : st.status === 'skipped' ? 'default' : 'overridden'}">${esc(st.status)}</span>
+            <span class="badge ${stepBadgeClass(st.status)}">${esc(st.status)}</span>
             ${st.response?.status ? `<span class="${statusClass(st.response.status)}">${st.response.status}</span>` : ''}
             <span class="muted">${st.latency_ms || 0}ms${st.delay_ms ? ` (+${st.delay_ms}ms delay)` : ''}</span>
+            <button class="btn btn-xs" data-replay-chain="${esc(ev.chain_run.id)}" data-from-step="${esc(st.id)}" title="Replay chain starting from step #${st.index} (${esc(st.id)}), reusing prior step outputs">Replay from here</button>
           </span>
         </div>
         ${st.span_id ? `<div class="muted mono">span_id: ${esc(st.span_id)} · attempts: ${st.attempts || 0}</div>` : ''}
@@ -603,7 +648,12 @@ function switchSubtab(name) {
 // --- SSE Live Stream ---
 
 function connectSSE() {
-  const es = new EventSource(`${API_BASE}/events/stream`);
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+  const es = new EventSource(`${API_BASE}/events/stream`, { withCredentials: true });
+  state.sse = es;
   const badge = $('#sse-badge');
 
   es.onopen = () => {
@@ -836,10 +886,27 @@ $('#scenarios-grid').addEventListener('click', async (e) => {
     } else if (act === 'copy-hdr') {
       await navigator.clipboard.writeText(`X-Mock-Scenario: ${name}`);
       toast('Header copied');
+    } else if (act === 'export-zip') {
+      const res = await fetch(`${API_BASE}/scenarios/${encodeURIComponent(name)}/export?format=zip`, { credentials: 'same-origin' });
+      if (res.status === 401) {
+        showAuthModal();
+        return;
+      }
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${name}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast(`Downloaded "${name}.zip"`);
     } else if (act === 'export') {
       const exp = await api(`/scenarios/${encodeURIComponent(name)}/export`);
       await navigator.clipboard.writeText(JSON.stringify(exp.files, null, 2));
-      toast(`Exported "${name}" markdown files to clipboard`);
+      toast(`Copied "${name}" markdown files to clipboard`);
     } else if (act === 'delete') {
       await api(`/scenarios/${encodeURIComponent(name)}`, { method: 'DELETE' });
       toast(`Deleted runtime scenario "${name}"`);
@@ -889,10 +956,53 @@ $('#event-detail').addEventListener('click', async (e) => {
   const replayBtn = e.target.closest('[data-replay-chain]');
   if (replayBtn) {
     try {
-      const res = await api(`/chains/${replayBtn.dataset.replayChain}/replay`, { method: 'POST' });
-      toast(`Replayed chain (${res.chain_run_id})`);
+      const fromStep = replayBtn.dataset.fromStep || '';
+      const body = fromStep ? { from_step: fromStep } : {};
+      const res = await api(`/chains/${replayBtn.dataset.replayChain}/replay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      toast(fromStep
+        ? `Partially replayed from "${fromStep}" (${res.chain_run_id})`
+        : `Replayed chain (${res.chain_run_id})`);
     } catch (err) { toast(err.message); }
   }
+});
+
+$('#auth-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const token = $('#auth-token-input').value.trim();
+  if (!token) return;
+  try {
+    await api('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    hideAuthModal();
+    toast('Signed in');
+    await refreshAll();
+    connectSSE();
+  } catch (err) {
+    const errEl = $('#auth-error');
+    errEl.textContent = err.message || 'Invalid admin token';
+    errEl.classList.remove('hidden');
+  }
+});
+
+$('#btn-logout').addEventListener('click', async () => {
+  try {
+    await api('/auth/logout', { method: 'POST' });
+  } catch { /* ignore */ }
+  state.routes = [];
+  state.scenarios = [];
+  state.events = [];
+  renderRoutes();
+  renderScenarios();
+  renderEvents();
+  showAuthModal();
+  toast('Signed out');
 });
 
 $('#btn-pause-feed').addEventListener('click', () => {
@@ -909,4 +1019,8 @@ $('#btn-clear-events').addEventListener('click', async () => {
   $('#event-detail').innerHTML = `<div class="empty-state">Events cleared.</div>`;
 });
 
-refreshAll().then(connectSSE).catch((err) => toast(`Init error: ${err.message}`));
+refreshAll()
+  .then(connectSSE)
+  .catch((err) => {
+    if (err.status !== 401) toast(`Init error: ${err.message}`);
+  });

@@ -24,6 +24,7 @@
 
 **`StepRun` statuses:**
 - `pending` → `waiting_delay` → `running` → `succeeded` | `failed` | `skipped` | `cancelled`
+- `reused` — step output carried forward from a prior run during a partial replay (`from_step`)
 
 ### 1.3 Step Execution Order
 For each step `i` (`1..N`) in declared order:
@@ -66,9 +67,13 @@ For each step `i` (`1..N`) in declared order:
      - `continue_on_error: true` → advances to step `i+1`.
      - `continue_on_error: false` → marks `ChainRun.Status = "failed"` and halts the chain.
 
-### 1.4 Manual Trigger & Replay
+### 1.4 Manual Trigger & Replay (Full and Partial)
 - **Manual trigger (`POST /_admin/routes/:id/trigger-chain`)**: runs a route's chain directly with optional simulated `req` and `res` objects — ideal for testing webhook consumers in isolation.
-- **Replay (`POST /_admin/chains/:runId/replay`)**: starts a new `ChainRun` using the captured `req`/`res` snapshot of a previous run (tagged with `replayed_from: runId`).
+- **Full replay (`POST /_admin/chains/:runId/replay`)**: starts a new `ChainRun` from step 1 using the captured `req`/`res` snapshot of a previous run (tagged with `replayed_from: runId`).
+- **Partial replay (`POST /_admin/chains/:runId/replay` with `from_step` / `from_step_index`)**:
+  - Starts execution from a specific step (identified by step `id` or 1-based index), tagging the new run with `replayed_from` and `replayed_from_step`.
+  - Steps before the start step are **not** re-executed; instead, their recorded outputs (`status`, `headers`, `body`, `body_raw`, `error`, `skipped`) from the source run are seeded into `steps.<id>` and `steps.<index>` and preserved in `ChainRun.Steps` with `status: "reused"`, so downstream templates (`{{steps.auth.body.access_token}}`) and `when` expressions evaluate identically.
+  - Optional `skip_delay: true` bypasses configured step delays during replay for faster debugging.
 
 ---
 

@@ -257,6 +257,23 @@ curl -X POST http://localhost:4001/_admin/scenarios \
     "name": "installment-12x-bug",
     "from_runtime": true
   }'
+
+# Download the full scenario as a ready-to-unzip Markdown bundle (scenarios/<name>/*.md)
+curl -o installment-12x-bug.zip \
+  "http://localhost:4001/_admin/scenarios/installment-12x-bug/export?format=zip"
+```
+
+### Partial Chain Replay (Starting from a Specific Step)
+
+If step 1 (`auth`) succeeded but step 2 (`notify`) failed while debugging a webhook consumer, replay from step 2 without re-running step 1 (prior step outputs like `{{steps.auth.body.access_token}}` are reused automatically):
+
+```bash
+curl -X POST http://localhost:4001/_admin/chains/chn_01JXYZ.../replay \
+  -H "Content-Type: application/json" \
+  -d '{
+    "from_step": "notify",
+    "skip_delay": true
+  }'
 ```
 
 ---
@@ -314,11 +331,14 @@ mockway serve \
   --port 8080 \
   --single-port \
   --admin-prefix /_mockway \
+  --admin-token "$MOCKWAY_ADMIN_TOKEN" \
   --log-format json \
   --log-file /var/log/mockway/events.jsonl \
   --otel-endpoint http://otel-collector:4318 \
   --otel-service-name payments-mock
 ```
+
+When `--admin-token` is set, API clients authenticate with `Authorization: Bearer <token>` (or `X-Admin-Token: <token>`), and browser users sign in via the Web UI modal (`POST /_admin/auth/login`).
 
 - **Data Plane**: `https://mocks.dev.internal/v1/...`
 - **Web UI**: `https://mocks.dev.internal/_mockway/`
