@@ -152,9 +152,207 @@ Because **mockway** ships as a single static binary (`CGO_ENABLED=0`, zero Node 
 
 ---
 
-## 2. Backlog Queue (`WIP — Under Review`)
+## 2. Ephemeral, Local Testing & CI Execution Mode (`WIP — Under Review`)
+
+### 2.1 Problem & Motivation
+Today **mockway** already loads `default/` and activates a target scenario at startup (`mockway serve --mocks ./mocks --scenario <name>` or via `--git-repo`) and supports parallel scenario isolation via `X-Mock-Scenario`. However, running **mockway** inside local automated tests, GitHub Actions pipelines, Docker Compose test stacks, or short-lived ephemeral environments still involves unnecessary friction:
+- The embedded Web UI and Admin API always start, binding `:4001` (dual-port) or reserving `/_mockway` (single-port) even when no human is inspecting via browser.
+- The container image (`gcr.io/distroless/static-debian12`) intentionally ships without `curl`, `wget`, or `sh`, making Docker `HEALTHCHECK` and GitHub Actions `services:` readiness checks awkward — especially when `--admin-token` is enabled or the Control Plane is disabled.
+- Calling `http.Server.ListenAndServe()` directly prevents usable ephemeral port allocation (`--port 0`) and introduces a startup readiness race before the socket is listening.
+- Running a test suite against an ephemeral mock requires brittle shell boilerplate (`mockway serve &`, `curl` polling loop, `trap kill`, exit-code forwarding).
+- Small test suites with isolated fixtures must still build a full `default/` + `scenarios/<name>/` directory tree instead of pointing directly to a flat fixture directory, single `.md` file, or exported `.zip` scenario bundle.
+- Tests asserting asynchronous `## Chain` webhooks have no deterministic synchronization endpoint, forcing arbitrary `sleep` calls or manual polling loops.
+
+### Core Design Invariant — Scenario Fidelity
+Ephemeral/CI flags are **strictly operational** (controlling UI/Admin exposure, ports, lifecycle, and logging verbosity). **No flag may disable or alter behavior explicitly declared inside a scenario or route** (such as `delay`, `## Request` validation mode, `retries`, or `when` expressions). If a scenario specifies a delay or contract rule, it must execute faithfully so tests validate the exact scenario contract.
+
+---
+
+### 2.2 Proposed Capabilities & Contracts
+
+#### 2.2.1 Runtime Control Plane Toggles (`--no-ui`, `--no-admin`)
+Keep the single-binary architecture intact (`embed.FS` remains compiled in; no separate build flavors) and control exposure at runtime:
+
+| CLI Flag | Environment Variable | Default | Behavior |
+| --- | --- | --- | --- |
+| `--no-ui` | `MOCKWAY_NO_UI` | `false` | Disables serving the embedded Web UI (UI paths return `404`), while keeping the Admin API (`/_admin/*` or `<admin-prefix>/api/*`) active for programmatic test assertions, scenario switching, and `runtime/reset`. |
+| `--no-admin` | `MOCKWAY_NO_ADMIN` | `false` | Disables the entire Control Plane (implies `--no-ui`). In dual-port mode, `--admin-port` is not bound at all. In `--single-port` mode, `--admin-prefix` is not reserved and the Data Plane owns `/*`. Best for immutable ephemeral environments. |
+
+#### 2.2.2 Explicit `net.Listen`, Real `--port 0`, and `--addr-file`
+Switch server startup from `srv.ListenAndServe()` to explicit `net.Listen("tcp", ...)` followed by `go srv.Serve(ln)`:
+- **Immediate bind validation**: port conflicts fail synchronously before launching background loops or child processes.
+- **Zero startup readiness race**: the kernel socket is already in `LISTEN` state before the startup log is emitted or a child test command is spawned.
+- **Real `--port 0` / `--admin-port 0` support**: the OS assigns free ephemeral ports (safe for parallel test runs), and `ln.Addr()` is logged and exposed as the actual bound address.
+- **Optional `--addr-file <path>` (`MOCKWAY_ADDR_FILE`)**: once listeners are bound, atomically writes a JSON file with resolved addresses (removed on graceful shutdown):
+
+```json
+{
+  "data_addr": "127.0.0.1:49312",
+  "data_url": "http://127.0.0.1:49312",
+  "admin_addr": "127.0.0.1:49313",
+  "admin_url": "http://127.0.0.1:49313/_admin",
+  "health_url": "http://127.0.0.1:49313/_admin/health"
+}
+```
+
+#### 2.2.3 Readiness Endpoint & `distroless`-Friendly `healthcheck` / `wait` Commands
+- **Unauthenticated readiness endpoint**: `GET /_admin/health` (or `<admin-prefix>/api/health` in `--single-port`) returns `200 OK` without requiring `--admin-token`:
+  ```json
+  {
+    "status": "ok",
+    "version": "0.4.0",
+    "active_scenario": "fraud-review"
+  }
+  ```
+- **CLI subcommands** (work natively inside `gcr.io/distroless/static-debian12` and CI runners with zero external binaries):
+  - `mockway healthcheck --url <http-url> [--timeout 2s]` — performs a single HTTP `GET` check (expects `2xx`) or `--tcp <host:port>` TCP dial check (works even when `--no-admin` is set), exiting `0` if healthy or `1` otherwise.
+  - `mockway wait --url <http-url> [--tcp <host:port>] [--timeout 15s] [--interval 100ms]` — polls until the endpoint/port becomes ready or timeout expires.
+
+#### 2.2.4 One-Shot Ephemeral Test Runner (`mockway run`)
+Runs **mockway** in-process for the exact lifetime of a test command:
+
+```bash
+mockway run \
+  --mocks ./mocks \
+  --scenario fraud-review \
+  --dump-events-on-fail ./artifacts/mockway-events.jsonl \
+  -- go test ./e2e/...
+```
+
+**Lifecycle:**
+1. Starts the server with ephemeral-friendly defaults unless explicitly overridden: `--host 127.0.0.1`, `--port 0`, `--admin-port 0`, `--no-ui=true`, `--log-level warn`.
+2. Because `net.Listen` runs synchronously before spawning the child process, the mock is immediately accepting connections with zero polling delay.
+3. Launches `<command> [args...]` inheriting `stdin`/`stdout`/`stderr`, forwarding `SIGINT`/`SIGTERM`, and injecting environment variables:
+   - `MOCKWAY_URL` (e.g. `http://127.0.0.1:49312`)
+   - `MOCKWAY_PORT` (e.g. `49312`)
+   - `MOCKWAY_ADMIN_URL` (e.g. `http://127.0.0.1:49313/_admin`, omitted when `--no-admin`)
+   - `MOCKWAY_ADMIN_PORT` (omitted when `--no-admin`)
+4. Upon child exit:
+   - If `--dump-events <file>` is set, or `--dump-events-on-fail <file>` is set and the child exited non-zero, writes captured Inspector events (`traffic`, `chain`, `audit`) as JSONL to `<file>` for CI artifact inspection.
+   - Performs graceful shutdown (draining active streams and chains within `--shutdown-timeout`).
+   - Exits with the **exact exit code** of `<command>`.
+
+#### 2.2.5 Simplified Fixture & Scenario Loading (Flat Dir / Single `.md` / `.zip`)
+Keep full backward compatibility with structured `mocks/` (`default/` + `scenarios/<name>/` + `_config.yaml`) while removing boilerplate for test-local fixtures:
+- **`--mocks <path>` auto-detection**:
+  - Directory with `default/` or `scenarios/` → standard structured layout (unchanged).
+  - Flat directory containing `.md` files (and optional `_config.yaml`) with no `default/` or `scenarios/` subdirs → loads all `.md` files into `default`.
+  - Single `.md` file → loads that route into `default`.
+  - `.zip` bundle → loads routes from the archive (`default/` / `scenarios/` if present, or flat `.md` entries into `default`).
+- **`--scenario-file <path>`** (`MOCKWAY_SCENARIO_FILE`):
+  - Accepts a `.md` file, a `.zip` scenario bundle (such as one exported from the Web UI/Admin API), or a flat directory of `.md` files.
+  - Loads its routes as a scenario in memory (deriving the scenario name from the filename/dirname unless `--scenario <name>` specifies it) and activates it immediately at boot — composing cleanly on top of `--mocks ./base-mocks` defaults.
+
+#### 2.2.6 Deterministic Async Chain Synchronization (`POST /_admin/chains/wait`)
+Replace the `sync.WaitGroup`-only wait in `internal/chain` with a race-free, leak-free **mutex + closed-channel broadcast** tracker:
+- Under `sync.Mutex`, `chain.Engine` tracks:
+  - `active int` and `idleCh chan struct{}` (closed whenever `active` transitions back to `0`, recreated when transitioning `0 → 1`);
+  - `activeByRunID map[string]chan struct{}` (closed when a specific `ChainRun` finishes);
+  - `activeByEventID map[string][]chan struct{}` (all active runs triggered by a given `event_id`).
+- Waiting callers select directly on `<-waitCh` and `<-ctx.Done()` — **zero extra goroutines**, **zero goroutine leaks on timeout/client cancel**, and **zero `WaitGroup.Add`/`Wait` concurrent races** under `go test -race`.
+- Graceful shutdown reuses the exact same `Engine.WaitIdle(ctx)` primitive.
+
+**Admin API Contract — `POST /_admin/chains/wait`:**
+- Accepts optional query parameters or JSON body:
+  - `timeout`: duration string (default `10s`, capped at `5m`)
+  - `chain_id`: wait for a specific `ChainRun` ID
+  - `event_id`: wait for all chains triggered by a specific `event_id`
+  - (if neither `chain_id` nor `event_id` is provided, waits until all currently active chains drain to idle)
+- **Response `200 OK`** (drained before timeout):
+  ```json
+  {
+    "drained": true,
+    "active_chains": 0,
+    "elapsed_ms": 412
+  }
+  ```
+- **Response `408 Request Timeout`** (timeout expired with chains still running):
+  ```json
+  {
+    "drained": false,
+    "active_chains": 1,
+    "elapsed_ms": 5000
+  }
+  ```
+
+#### 2.2.7 Operational Ephemeral Profile (`--ephemeral` / `--ci`)
+A convenience shorthand (`--ephemeral`, alias `--ci`, env `MOCKWAY_EPHEMERAL=false`) that sets **operational defaults only** (any explicit flag overrides it):
+- `--no-ui=true`
+- `--log-level=warn`
+- `--watch=false`
+- `--state-db=""` (pure in-memory)
+
+It **never** alters scenario semantics (delays, validation modes, retries, or matchers).
+
+---
+
+### 2.3 Usage Examples (Local & GitHub Actions)
+
+#### GitHub Actions — One-Shot `mockway run` with Failure Artifacts
+```yaml
+- name: Run integration tests against fraud-review scenario
+  run: |
+    mockway run \
+      --mocks ./mocks \
+      --scenario fraud-review \
+      --dump-events-on-fail ./mockway-events.jsonl \
+      -- go test -v ./e2e/...
+
+- name: Upload mockway events on failure
+  if: failure()
+  uses: actions/upload-artifact@v4
+  with:
+    name: mockway-events
+    path: ./mockway-events.jsonl
+```
+
+#### GitHub Actions `services:` / Docker Compose (`distroless` + `healthcheck`)
+```yaml
+services:
+  mockway:
+    image: ghcr.io/lramosduarte/mockway:latest
+    ports:
+      - 4000:4000
+      - 4001:4001
+    env:
+      MOCKWAY_MOCKS_DIR: /mocks
+      MOCKWAY_SCENARIO: gateway-outage
+      MOCKWAY_EPHEMERAL: "true"
+    options: >-
+      --health-cmd "/usr/local/bin/mockway healthcheck --url http://127.0.0.1:4001/_admin/health"
+      --health-interval 2s
+      --health-timeout 2s
+      --health-retries 10
+```
+
+#### Local Test — Flat Fixture + Deterministic Webhook Synchronization
+```bash
+mockway run \
+  --mocks ./mocks \
+  --scenario-file ./testdata/checkout-timeout.zip \
+  -- hurl --test --variable base_url=$MOCKWAY_URL ./testdata/checkout.hurl
+```
+
+---
+
+### 2.4 Affected Specs & Packages (When Approved)
+- **Normative specs**: `specs/01-architecture.md` (CLI flags, `run`/`healthcheck`/`wait` subcommands, `--addr-file`, `--ephemeral`), `specs/04-chain-and-proxy.md` (mutex/channel wait model), `specs/05-admin-api.md` (`GET /_admin/health`, `POST /_admin/chains/wait`), `docs/usage.md` (CI & local testing section).
+- **Packages**: `cmd/mockway`, `internal/chain`, `internal/admin`, `internal/parser`, `internal/inspector`, `internal/integration`.
+
+---
+
+### 2.5 Open Questions / Acceptance Checklist Before Implementation
+- [ ] Confirm health check path when `--no-admin` is active: rely solely on `mockway healthcheck --tcp <host:port>` (zero Data Plane path reservation, recommended) vs adding an opt-in `--health-path`.
+- [ ] Confirm `POST /_admin/chains/wait` status code on timeout (`408 Request Timeout` vs `200 OK` with `"drained": false`).
+- [ ] Confirm whether `mockway run` should also support `--no-admin` cleanly (omitting `MOCKWAY_ADMIN_URL` and still supporting `--dump-events-on-fail` in-process from the Inspector instance).
+- [ ] Confirm `--scenario-file` behavior when the bundle contains multiple scenarios inside a `.zip` (error unless `--scenario <name>` selects one, or load all and require `--scenario` to activate).
+
+---
+
+## 3. Backlog Queue (`WIP — Under Review`)
 
 Future standalone feature proposals can be added below as independent sections (with problem statement, API/DSL impact, and acceptance checklist) before moving into the normative specs (`01`–`06`):
 
 - *(Proposed)* **Visual Scenario Request Graph & Flow Preview** — Section 1 above (`WIP — Under Review`).
+- *(Proposed)* **Ephemeral, Local Testing & CI Execution Mode** — Section 2 above (`WIP — Under Review`).
 - *(Idea)* **Live Trace Replay & Diff in Graph View** — overlay captured Inspector traces onto the scenario graph to compare expected vs actual path/status/chain execution.

@@ -280,3 +280,4 @@ EXPOSE 8080
 ### Next Planned Features (`WIP — Under Review`)
 Instead of numbered phases, upcoming capabilities are tracked as standalone design proposals in [`07-planned-features.md`](./07-planned-features.md):
 - [ ] **Visual Scenario Request Graph & Flow Preview** (`WIP — Under Review`) — scenario-wide & effective topology graph (Mermaid / interactive SVG) showing overrides, `## Request` gates, `proxy`/`sse`/`ws`, and `## Chain` branches.
+- [ ] **Ephemeral, Local Testing & CI Execution Mode** (`WIP — Under Review`) — `--no-ui`/`--no-admin`, `net.Listen` + `--port 0`/`--addr-file`, `mockway run`, `distroless`-friendly `healthcheck`/`wait`, flat/single-file/ZIP fixture loading, race-free `POST /_admin/chains/wait`, and `--ephemeral`/`--ci` operational defaults.
