@@ -23,8 +23,8 @@ func TestLoadExamplesDirectoryStrict(t *testing.T) {
 			t.Errorf("validation warning: %s", w.Error())
 		}
 	}
-	if len(loaded.Defaults) != 4 {
-		t.Fatalf("expected 4 default routes, got %d", len(loaded.Defaults))
+	if len(loaded.Defaults) != 6 {
+		t.Fatalf("expected 6 default routes, got %d", len(loaded.Defaults))
 	}
 	if len(loaded.Scenarios) != 3 {
 		t.Fatalf("expected 3 scenarios, got %d", len(loaded.Scenarios))
@@ -134,5 +134,192 @@ func TestValidateRouteErrors(t *testing.T) {
 	ValidateRoute(bad, &cfg, false, &res)
 	if len(res.Errors) < 8 {
 		t.Fatalf("expected many validation errors, got %d: %+v", len(res.Errors), res.Errors)
+	}
+}
+
+func TestParseAndValidateRequestContract(t *testing.T) {
+	src := `---
+id: contract-route
+match:
+  method: POST
+  path: /v1/orders
+---
+
+## Request
+
+` + "```yaml" + `
+validate: strict
+error_status: 422
+headers:
+  x-api-key:
+    type: string
+    required: true
+    min_length: 8
+query:
+  currency:
+    type: string
+    enum: [USD, BRL]
+    default: USD
+body:
+  amount:
+    type: integer
+    required: true
+    min: 1
+    max: 1000
+  customer.email:
+    type: string
+    format: email
+` + "```" + `
+
+## Response
+
+` + "```yaml" + `
+status: 201
+` + "```" + `
+
+` + "```json" + `
+{"ok": true}
+` + "```" + `
+`
+	route, err := ParseMarkdown([]byte(src), "fallback")
+	if err != nil {
+		t.Fatalf("ParseMarkdown failed: %v", err)
+	}
+	if !route.HasRequest || route.Request == nil {
+		t.Fatalf("expected parsed RequestSpec")
+	}
+	if route.Request.Validate != "strict" || route.Request.ErrorStatus != 422 {
+		t.Fatalf("unexpected request spec header: %+v", route.Request)
+	}
+	if _, ok := route.Request.Body["customer.email"]; !ok {
+		t.Fatalf("expected customer.email in body rules")
+	}
+
+	cfg := domain.DefaultConfig()
+	var vr ValidationResult
+	ValidateRoute(route, &cfg, false, &vr)
+	if vr.HasErrors() || vr.HasWarnings() {
+		t.Fatalf("expected clean validation, got errors=%+v warnings=%+v", vr.Errors, vr.Warnings)
+	}
+
+	// Round-trip serialization
+	md, err := SerializeMarkdown(route)
+	if err != nil {
+		t.Fatalf("SerializeMarkdown failed: %v", err)
+	}
+	route2, err := ParseMarkdown([]byte(md), "fallback")
+	if err != nil {
+		t.Fatalf("re-parse failed: %v\n%s", err, md)
+	}
+	if route2.Request == nil || route2.Request.ErrorStatus != 422 || len(route2.Request.Body) != 2 {
+		t.Fatalf("round-trip RequestSpec mismatch: %+v", route2.Request)
+	}
+
+	// Invalid request contract rules
+	minV, maxV := 10.0, 5.0
+	minL := 3
+	badReq := &domain.Route{
+		ID:   "bad-req",
+		Mode: domain.ModeMock,
+		Match: domain.MatchConfig{
+			Method: "POST",
+			Path:   "/v1/bad",
+		},
+		HasResponse: true,
+		Response:    domain.ResponseSpec{Status: 200},
+		Request: &domain.RequestSpec{
+			Validate:    "invalid-mode",
+			ErrorStatus: 200,
+			Body: map[string]domain.FieldRule{
+				"a": {Type: "bogus", Format: "unknown", Pattern: "[unclosed"},
+				"b": {Type: "integer", Min: &minV, Max: &maxV, MinLength: &minL},
+			},
+		},
+	}
+	var vrBad ValidationResult
+	ValidateRoute(badReq, &cfg, false, &vrBad)
+	if len(vrBad.Errors) < 6 {
+		t.Fatalf("expected >= 6 errors for bad RequestSpec, got %d: %+v", len(vrBad.Errors), vrBad.Errors)
+	}
+	if len(vrBad.Warnings) == 0 {
+		t.Fatalf("expected warning for min_length on integer field")
+	}
+}
+
+func TestParseAndValidateStreamSSEAndWS(t *testing.T) {
+	sseDoc := `---
+id: payments-stream
+mode: sse
+match:
+  method: GET
+  path: /v1/payments/:id/events
+---
+
+## Stream
+
+` + "```yaml" + `
+heartbeat: 15s
+loop: false
+events:
+  - event: payment.pending
+    delay: 100ms
+    type: json
+    data:
+      payment_id: "{{req.params.id}}"
+      status: PENDING
+` + "```" + `
+`
+	r, err := ParseMarkdown([]byte(sseDoc), "fallback")
+	if err != nil {
+		t.Fatalf("ParseMarkdown SSE failed: %v", err)
+	}
+	if r.Mode != domain.ModeSSE || r.Stream == nil || len(r.Stream.Events) != 1 {
+		t.Fatalf("unexpected parsed SSE route: %+v", r)
+	}
+	cfg := domain.DefaultConfig()
+	var vr ValidationResult
+	ValidateRoute(r, &cfg, false, &vr)
+	if vr.HasErrors() || vr.HasWarnings() {
+		t.Fatalf("expected clean SSE validation, got errors=%+v warnings=%+v", vr.Errors, vr.Warnings)
+	}
+	md, err := SerializeMarkdown(r)
+	if err != nil {
+		t.Fatalf("SerializeMarkdown SSE failed: %v", err)
+	}
+	r2, err := ParseMarkdown([]byte(md), "fallback")
+	if err != nil || r2.Stream == nil || len(r2.Stream.Events) != 1 {
+		t.Fatalf("round-trip SSE failed: err=%v r2=%+v", err, r2)
+	}
+
+	wsDoc := `---
+id: chat-ws
+mode: ws
+match:
+  method: GET
+  path: /v1/ws/:room
+---
+
+## Stream
+
+` + "```yaml" + `
+heartbeat: 20s
+close_code: 1000
+on_connect:
+  - type: json
+    data:
+      event: connected
+on_message:
+  - when: 'msg.raw startsWith "echo:"'
+    echo: true
+` + "```" + `
+`
+	rw, err := ParseMarkdown([]byte(wsDoc), "fallback")
+	if err != nil {
+		t.Fatalf("ParseMarkdown WS failed: %v", err)
+	}
+	var vrW ValidationResult
+	ValidateRoute(rw, &cfg, false, &vrW)
+	if vrW.HasErrors() || vrW.HasWarnings() {
+		t.Fatalf("expected clean WS validation, got errors=%+v warnings=%+v", vrW.Errors, vrW.Warnings)
 	}
 }

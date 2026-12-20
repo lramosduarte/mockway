@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -20,15 +21,17 @@ import (
 
 	"github.com/lramosduarte/mockway/internal/chain"
 	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/hurl"
 	"github.com/lramosduarte/mockway/internal/inspector"
 	"github.com/lramosduarte/mockway/internal/logging"
+	"github.com/lramosduarte/mockway/internal/openapi"
 	"github.com/lramosduarte/mockway/internal/parser"
 	"github.com/lramosduarte/mockway/internal/store"
 	"github.com/lramosduarte/mockway/internal/telemetry"
 )
 
 const (
-	Version         = "0.2.0"
+	Version         = "0.3.0"
 	adminCookieName = "mockway_admin_token"
 )
 
@@ -130,6 +133,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleRuntimeReset(w, r)
 	case path == "/reload" && r.Method == http.MethodPost:
 		a.handleReload(w, r)
+	case path == "/export/openapi" && r.Method == http.MethodGet:
+		a.handleExportOpenAPI(w, r)
+	case path == "/export/hurl" && r.Method == http.MethodGet:
+		a.handleExportHurl(w, r)
 	case path == "/routes" || strings.HasPrefix(path, "/routes/"):
 		a.dispatchRoutes(w, r, path)
 	case path == "/scenarios" || strings.HasPrefix(path, "/scenarios/"):
@@ -148,12 +155,17 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	counts := a.store.Counts()
 	scenarios, active := a.store.ListScenarios()
 	stored, maxEv, activeChains := a.ins.Stats()
+	stateEnabled, statePath := a.store.StateDBInfo()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":         Version,
-		"uptime_seconds":  int64(time.Since(a.startedAt).Seconds()),
-		"mocks_dir":       a.mocksDir,
-		"auth_enabled":    a.adminToken != "",
+		"version":        Version,
+		"uptime_seconds": int64(time.Since(a.startedAt).Seconds()),
+		"mocks_dir":      a.mocksDir,
+		"auth_enabled":   a.adminToken != "",
+		"state_db": map[string]any{
+			"enabled": stateEnabled,
+			"path":    statePath,
+		},
 		"active_scenario": active,
 		"routes":          counts,
 		"scenarios_count": len(scenarios),
@@ -399,9 +411,9 @@ func (a *API) handlePatchRouteMode(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 	switch body.Mode {
-	case domain.ModeMock, domain.ModeProxy, domain.ModeOff:
+	case domain.ModeMock, domain.ModeProxy, domain.ModeOff, domain.ModeSSE, domain.ModeWS:
 	default:
-		writeError(w, http.StatusBadRequest, "validation_error", "mode must be mock, proxy, or off", nil)
+		writeError(w, http.StatusBadRequest, "validation_error", "mode must be mock, proxy, off, sse, or ws", nil)
 		return
 	}
 
@@ -470,8 +482,9 @@ func (a *API) handleExportRoute(w http.ResponseWriter, _ *http.Request, id strin
 		return
 	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(md))
+	_, _ = w.Write([]byte(md)) // #nosec G705 -- served as text/markdown with nosniff
 }
 
 func (a *API) handleTriggerChain(w http.ResponseWriter, r *http.Request, id string) {
@@ -524,6 +537,10 @@ func (a *API) dispatchScenarios(w http.ResponseWriter, r *http.Request, path str
 		prev := a.store.DeactivateScenario()
 		a.audit(r, "scenario.deactivated", prev, "Deactivated global scenario (returned to default)", nil)
 		writeJSON(w, http.StatusOK, map[string]any{"active": "", "previous": prev})
+		return
+	}
+	if path == "/scenarios/import" && r.Method == http.MethodPost {
+		a.handleImportScenarios(w, r)
 		return
 	}
 
@@ -590,11 +607,53 @@ func (a *API) handleListScenarios(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *API) handleCreateScenario(w http.ResponseWriter, r *http.Request) {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "text/markdown") || strings.HasPrefix(ct, "text/plain") {
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" {
+			writeError(w, http.StatusBadRequest, "validation_error", "query param 'name' is required when posting text/markdown", nil)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+			return
+		}
+		rt, err := parser.ParseMarkdown(raw, name)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "validation_error", err.Error(), nil)
+			return
+		}
+		cfg := a.store.Config()
+		var vr parser.ValidationResult
+		parser.ValidateRoute(rt, &cfg, false, &vr)
+		if vr.HasErrors() {
+			writeError(w, http.StatusBadRequest, "validation_error", vr.Errors[0].Message, vr.Errors)
+			return
+		}
+		sc, err := a.store.CreateRuntimeScenario(name, false, false, []*domain.Route{rt})
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				writeError(w, http.StatusConflict, "conflict", err.Error(), nil)
+				return
+			}
+			writeError(w, http.StatusBadRequest, "validation_error", err.Error(), nil)
+			return
+		}
+		a.audit(r, "scenario.created", sc.Name,
+			fmt.Sprintf("Created runtime scenario %q from Markdown (%d route)", sc.Name, len(sc.Routes)),
+			map[string]any{"source": "markdown", "routes_count": len(sc.Routes)})
+		writeJSON(w, http.StatusCreated, sc)
+		return
+	}
+
 	var body struct {
 		Name         string            `json:"name"`
 		FromRuntime  bool              `json:"from_runtime"`
 		ClearRuntime bool              `json:"clear_runtime"`
 		Routes       []json.RawMessage `json:"routes"`
+		Files        map[string]string `json:"files"`
+		Markdown     string            `json:"markdown"`
 	}
 	if err := decodeJSON(r.Body, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
@@ -623,6 +682,41 @@ func (a *API) handleCreateScenario(w http.ResponseWriter, r *http.Request) {
 			}
 			explicit = append(explicit, rt)
 		}
+		if len(body.Files) > 0 {
+			fileNames := make([]string, 0, len(body.Files))
+			for fname := range body.Files {
+				fileNames = append(fileNames, fname)
+			}
+			sort.Strings(fileNames)
+			for _, fname := range fileNames {
+				rt, err := parser.ParseMarkdown([]byte(body.Files[fname]), strings.TrimSuffix(filepath.Base(fname), ".md"))
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("%s: %v", fname, err), nil)
+					return
+				}
+				var vr parser.ValidationResult
+				parser.ValidateRoute(rt, &cfg, false, &vr)
+				if vr.HasErrors() {
+					writeError(w, http.StatusBadRequest, "validation_error", vr.Errors[0].Message, vr.Errors)
+					return
+				}
+				explicit = append(explicit, rt)
+			}
+		}
+		if strings.TrimSpace(body.Markdown) != "" {
+			rt, err := parser.ParseMarkdown([]byte(body.Markdown), body.Name)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "validation_error", err.Error(), nil)
+				return
+			}
+			var vr parser.ValidationResult
+			parser.ValidateRoute(rt, &cfg, false, &vr)
+			if vr.HasErrors() {
+				writeError(w, http.StatusBadRequest, "validation_error", vr.Errors[0].Message, vr.Errors)
+				return
+			}
+			explicit = append(explicit, rt)
+		}
 	}
 
 	sc, err := a.store.CreateRuntimeScenario(body.Name, body.FromRuntime, body.ClearRuntime, explicit)
@@ -638,6 +732,249 @@ func (a *API) handleCreateScenario(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("Created runtime scenario %q (%d routes)", sc.Name, len(sc.Routes)),
 		map[string]any{"from_runtime": body.FromRuntime, "routes_count": len(sc.Routes)})
 	writeJSON(w, http.StatusCreated, sc)
+}
+
+const maxScenarioImportBytes = 20 * 1024 * 1024 // 20 MB
+
+func (a *API) handleImportScenarios(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxScenarioImportBytes+1024*1024)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	defaultName := strings.TrimSpace(r.URL.Query().Get("name"))
+	activate := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("activate")), "true") || strings.TrimSpace(r.URL.Query().Get("activate")) == "1"
+
+	// Map of scenarioName -> map[filename]markdownBytes
+	grouped := map[string]map[string][]byte{}
+	addFile := func(scName, fname string, raw []byte) {
+		if grouped[scName] == nil {
+			grouped[scName] = map[string][]byte{}
+		}
+		grouped[scName][fname] = raw
+	}
+
+	extractZIP := func(zipBytes []byte, fallbackName string) error {
+		zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if err != nil {
+			return fmt.Errorf("invalid zip archive: %w", err)
+		}
+		var totalRead int64
+		foundMD := 0
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			clean := strings.TrimPrefix(filepath.ToSlash(f.Name), "./")
+			base := filepath.Base(clean)
+			if strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || !strings.EqualFold(filepath.Ext(base), ".md") {
+				continue
+			}
+			rc, err := f.Open()
+			if err != nil {
+				return fmt.Errorf("read zip entry %q: %w", clean, err)
+			}
+			data, err := io.ReadAll(io.LimitReader(rc, maxScenarioImportBytes-totalRead+1))
+			_ = rc.Close()
+			if err != nil {
+				return fmt.Errorf("read zip entry %q: %w", clean, err)
+			}
+			totalRead += int64(len(data))
+			if totalRead > maxScenarioImportBytes {
+				return fmt.Errorf("zip archive exceeds maximum uncompressed size (%d bytes)", maxScenarioImportBytes)
+			}
+			scName := inferScenarioFromZipPath(clean, fallbackName)
+			if scName == "" {
+				return fmt.Errorf("cannot infer scenario name for %q: pass 'name' or structure archive as scenarios/<name>/*.md", clean)
+			}
+			addFile(scName, clean, data)
+			foundMD++
+		}
+		if foundMD == 0 {
+			return fmt.Errorf("zip archive contains no .md route files")
+		}
+		return nil
+	}
+
+	switch {
+	case strings.HasPrefix(ct, "application/zip"):
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxScenarioImportBytes+1))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+			return
+		}
+		if len(raw) > maxScenarioImportBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds 20 MB limit", nil)
+			return
+		}
+		if err := extractZIP(raw, defaultName); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+			return
+		}
+	case strings.HasPrefix(ct, "multipart/form-data"):
+		if err := r.ParseMultipartForm(maxScenarioImportBytes); err != nil { // #nosec G120 -- r.Body is bounded via http.MaxBytesReader at handler entry
+			writeError(w, http.StatusBadRequest, "invalid_payload", fmt.Sprintf("parse multipart form: %v", err), nil)
+			return
+		}
+		if formName := strings.TrimSpace(r.FormValue("name")); formName != "" {
+			defaultName = formName
+		}
+		if v := strings.TrimSpace(r.FormValue("activate")); v != "" {
+			activate = strings.EqualFold(v, "true") || v == "1"
+		}
+		var fileHeaders []*multipart.FileHeader
+		if r.MultipartForm != nil {
+			for _, key := range []string{"files", "file"} {
+				fileHeaders = append(fileHeaders, r.MultipartForm.File[key]...)
+			}
+		}
+		if len(fileHeaders) == 0 {
+			writeError(w, http.StatusBadRequest, "invalid_payload", "multipart upload must include at least one 'file' or 'files' field", nil)
+			return
+		}
+		var totalUploaded int64
+		for _, fh := range fileHeaders {
+			rc, err := fh.Open()
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+				return
+			}
+			data, err := io.ReadAll(io.LimitReader(rc, maxScenarioImportBytes-totalUploaded+1))
+			_ = rc.Close()
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+				return
+			}
+			totalUploaded += int64(len(data))
+			if totalUploaded > maxScenarioImportBytes {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds 20 MB limit", nil)
+				return
+			}
+			ext := strings.ToLower(filepath.Ext(fh.Filename))
+			if ext == ".zip" {
+				fallback := defaultName
+				if fallback == "" {
+					fallback = strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
+				}
+				if err := extractZIP(data, fallback); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+					return
+				}
+			} else if ext == ".md" {
+				scName := defaultName
+				if scName == "" {
+					scName = strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
+				}
+				addFile(scName, fh.Filename, data)
+			} else {
+				writeError(w, http.StatusBadRequest, "invalid_payload", fmt.Sprintf("unsupported file %q (only .md and .zip are supported)", fh.Filename), nil)
+				return
+			}
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_payload", "Content-Type must be multipart/form-data or application/zip", nil)
+		return
+	}
+
+	// Parse and validate every route across all scenarios atomically before mutating store.
+	cfg := a.store.Config()
+	scNames := make([]string, 0, len(grouped))
+	for scName := range grouped {
+		scNames = append(scNames, scName)
+	}
+	sort.Strings(scNames)
+
+	parsedScenarios := make(map[string][]*domain.Route, len(scNames))
+	for _, scName := range scNames {
+		if scName == "" || strings.ContainsAny(scName, "/\\ ") {
+			writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("invalid scenario name %q", scName), nil)
+			return
+		}
+		// Reject disk scenario collisions up front for atomicity.
+		if existing, ok := a.store.GetScenario(scName); ok && existing.Source == "disk" {
+			writeError(w, http.StatusConflict, "conflict", fmt.Sprintf("disk scenario %q already exists; choose a different runtime scenario name", scName), nil)
+			return
+		}
+		filesMap := grouped[scName]
+		fnames := make([]string, 0, len(filesMap))
+		for f := range filesMap {
+			fnames = append(fnames, f)
+		}
+		sort.Strings(fnames)
+
+		seenIDs := map[string]bool{}
+		var routes []*domain.Route
+		for _, fname := range fnames {
+			defaultID := strings.TrimSuffix(filepath.Base(fname), filepath.Ext(fname))
+			rt, err := parser.ParseMarkdown(filesMap[fname], defaultID)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("scenario %q (%s): %v", scName, fname, err), nil)
+				return
+			}
+			if seenIDs[rt.ID] {
+				writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("scenario %q has duplicate route id %q", scName, rt.ID), nil)
+				return
+			}
+			seenIDs[rt.ID] = true
+			var vr parser.ValidationResult
+			parser.ValidateRoute(rt, &cfg, false, &vr)
+			if vr.HasErrors() {
+				writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("scenario %q (%s): %s", scName, fname, vr.Errors[0].Message), vr.Errors)
+				return
+			}
+			routes = append(routes, rt)
+		}
+		parsedScenarios[scName] = routes
+	}
+
+	importedSummaries := make([]map[string]any, 0, len(scNames))
+	for _, scName := range scNames {
+		sc, err := a.store.CreateRuntimeScenario(scName, false, false, parsedScenarios[scName])
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				writeError(w, http.StatusConflict, "conflict", err.Error(), nil)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
+			return
+		}
+		routeIDs := make([]string, 0, len(sc.Routes))
+		for _, rt := range sc.Routes {
+			routeIDs = append(routeIDs, rt.ID)
+		}
+		importedSummaries = append(importedSummaries, map[string]any{
+			"name":         sc.Name,
+			"source":       sc.Source,
+			"routes_count": len(sc.Routes),
+			"route_ids":    routeIDs,
+		})
+		a.audit(r, "scenario.imported", sc.Name,
+			fmt.Sprintf("Imported runtime scenario %q (%d route(s))", sc.Name, len(sc.Routes)),
+			map[string]any{"routes_count": len(sc.Routes), "route_ids": routeIDs})
+	}
+
+	activeScenario := a.store.ActiveScenario()
+	if activate && len(scNames) == 1 {
+		if err := a.store.ActivateScenario(scNames[0]); err == nil {
+			activeScenario = scNames[0]
+			a.audit(r, "scenario.activated", scNames[0], fmt.Sprintf("Activated imported scenario %q", scNames[0]), nil)
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"imported": importedSummaries,
+		"active":   activeScenario,
+	})
+}
+
+func inferScenarioFromZipPath(cleanPath, fallbackName string) string {
+	parts := strings.Split(strings.Trim(cleanPath, "/"), "/")
+	// Expected export layout: scenarios/<scenario-name>/<file>.md
+	if len(parts) >= 3 && strings.EqualFold(parts[0], "scenarios") {
+		return parts[1]
+	}
+	// If archive has a single top-level folder <scenario-name>/<file>.md and no explicit override:
+	if fallbackName == "" && len(parts) >= 2 && !strings.EqualFold(parts[0], "default") {
+		return parts[0]
+	}
+	return fallbackName
 }
 
 // --- Events & SSE ---
@@ -1058,26 +1395,139 @@ func normalizeBodyField(raw json.RawMessage) (json.RawMessage, error) {
 	return raw, nil
 }
 
+func (a *API) handleExportOpenAPI(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "yaml"
+	}
+	if format != "yaml" && format != "json" {
+		writeError(w, http.StatusBadRequest, "invalid_query", "format must be 'yaml' or 'json'", nil)
+		return
+	}
+	includeScenarios := true
+	if raw := strings.TrimSpace(q.Get("include_scenarios")); raw != "" {
+		includeScenarios = !strings.EqualFold(raw, "false") && raw != "0"
+	}
+	scenario := strings.TrimSpace(q.Get("scenario"))
+	title := strings.TrimSpace(q.Get("title"))
+	if title == "" {
+		title = "Mockway API"
+	}
+
+	routes, _ := a.store.ListEffectiveRoutes(store.EffectiveRouteFilter{})
+	scList, _ := a.store.ListScenarios()
+	scMap := make(map[string]*domain.Scenario, len(scList))
+	for _, sc := range scList {
+		scMap[sc.Name] = sc
+	}
+
+	data, _, err := openapi.ExportOpenAPIFromRoutes(routes, scMap, openapi.ExportOptions{
+		Title:            title,
+		Version:          Version,
+		Format:           format,
+		IncludeScenarios: includeScenarios,
+		Scenario:         scenario,
+	})
+	if err != nil {
+		if scenario != "" && strings.Contains(err.Error(), "not found") {
+			writeError(w, http.StatusNotFound, "not_found", err.Error(), nil)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "export_error", err.Error(), nil)
+		return
+	}
+
+	if format == "json" {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (a *API) handleExportHurl(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	routeID := strings.TrimSpace(q.Get("route"))
+	baseURL := strings.TrimSpace(q.Get("base_url"))
+	if baseURL == "" {
+		baseURL = "{{base_url}}"
+	}
+	scenario := strings.TrimSpace(q.Get("scenario"))
+	includeChains := true
+	if raw := strings.TrimSpace(q.Get("include_chains")); raw != "" {
+		includeChains = !strings.EqualFold(raw, "false") && raw != "0"
+	}
+
+	var routes []*domain.Route
+	if scenario != "" {
+		sc, ok := a.store.GetScenario(scenario)
+		if !ok {
+			writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scenario %q not found", scenario), nil)
+			return
+		}
+		routes = sc.Routes
+	} else {
+		routes, _ = a.store.ListEffectiveRoutes(store.EffectiveRouteFilter{})
+	}
+
+	data, _, err := hurl.ExportHurl(routes, hurl.ExportOptions{
+		BaseURL:       baseURL,
+		RouteID:       routeID,
+		Scenario:      scenario,
+		IncludeChains: includeChains,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			writeError(w, http.StatusNotFound, "not_found", err.Error(), nil)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "export_error", err.Error(), nil)
+		return
+	}
+
+	filename := "mockway.hurl"
+	if routeID != "" {
+		filename = strings.ReplaceAll(routeID, "/", "-") + ".hurl"
+	} else if scenario != "" {
+		filename = scenario + ".hurl"
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data) // #nosec G705 -- served as text/plain attachment with nosniff
+}
+
 func routeSummary(rt *domain.Route) map[string]any {
+	hasReq := rt.Request != nil && !rt.Request.IsEmpty()
+	validateMode := ""
+	if hasReq {
+		validateMode = rt.Request.EffectiveValidate()
+	}
 	return map[string]any{
-		"id":              rt.ID,
-		"name":            rt.Name,
-		"layer":           rt.Layer,
-		"scenario":        rt.Scenario,
-		"mode":            rt.Mode,
-		"priority":        rt.Priority,
-		"tags":            rt.Tags,
-		"match":           rt.Match,
-		"response_status": rt.Response.Status,
-		"response_delay":  rt.Response.Delay,
-		"has_chain":       len(rt.Chain) > 0,
-		"chain_steps":     len(rt.Chain),
-		"has_proxy":       rt.Proxy != nil && rt.Proxy.Target != "",
-		"times":           rt.Times,
-		"remaining_times": rt.RemainingTimes,
-		"ttl":             rt.TTL,
-		"expires_at":      rt.ExpiresAt,
-		"source_file":     rt.SourceFile,
+		"id":                   rt.ID,
+		"name":                 rt.Name,
+		"layer":                rt.Layer,
+		"scenario":             rt.Scenario,
+		"mode":                 rt.Mode,
+		"priority":             rt.Priority,
+		"tags":                 rt.Tags,
+		"match":                rt.Match,
+		"response_status":      rt.Response.Status,
+		"response_delay":       rt.Response.Delay,
+		"has_request_contract": hasReq,
+		"validate_mode":        validateMode,
+		"has_stream":           rt.Stream != nil && !rt.Stream.IsEmpty(),
+		"has_chain":            len(rt.Chain) > 0,
+		"chain_steps":          len(rt.Chain),
+		"has_proxy":            rt.Proxy != nil && rt.Proxy.Target != "",
+		"times":                rt.Times,
+		"remaining_times":      rt.RemainingTimes,
+		"ttl":                  rt.TTL,
+		"expires_at":           rt.ExpiresAt,
+		"source_file":          rt.SourceFile,
 	}
 }
 
@@ -1185,6 +1635,7 @@ func (a *API) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid admin token", nil)
 		return
 	}
+	// #nosec G124 -- Secure is set dynamically for HTTPS; mockway also serves local HTTP dev sessions
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookieName,
 		Value:    a.adminToken,
@@ -1197,6 +1648,7 @@ func (a *API) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	// #nosec G124 -- Secure is set dynamically for HTTPS; mockway also serves local HTTP dev sessions
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookieName,
 		Value:    "",

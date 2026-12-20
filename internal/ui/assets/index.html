@@ -24,7 +24,9 @@
       </div>
     </div>
     <div class="topbar-right">
+      <span id="statedb-badge" class="pill pill-neutral hidden" title="SQLite runtime persistence enabled">SQLite</span>
       <span id="runtime-badge" class="pill pill-neutral">0 runtime</span>
+      <button id="btn-export-openapi" class="btn btn-sm" title="Download OpenAPI 3.1 YAML">OpenAPI 3.1</button>
       <button id="btn-reset" class="btn btn-sm btn-danger">Reset Runtime</button>
       <button id="btn-reload" class="btn btn-sm">Reload .md</button>
       <button id="btn-new-route" class="btn btn-primary btn-sm">+ New Route</button>
@@ -54,6 +56,8 @@
           <button class="chip active" data-mode="">Any mode</button>
           <button class="chip" data-mode="mock">mock</button>
           <button class="chip" data-mode="proxy">proxy</button>
+          <button class="chip" data-mode="sse">sse</button>
+          <button class="chip" data-mode="ws">ws</button>
           <button class="chip" data-mode="off">off</button>
         </div>
       </div>
@@ -64,7 +68,10 @@
     <section id="panel-scenarios" class="panel">
       <div class="toolbar">
         <div class="hint">Activate a scenario globally or scope per request with <code>X-Mock-Scenario: &lt;name&gt;</code>.</div>
-        <button id="btn-save-scenario" class="btn btn-primary btn-sm">Save Runtime Overrides as Scenario</button>
+        <div class="ctrl-group">
+          <button id="btn-upload-scenario" class="btn btn-sm">Upload .md / .zip</button>
+          <button id="btn-save-scenario" class="btn btn-primary btn-sm">Save Runtime Overrides as Scenario</button>
+        </div>
       </div>
       <div id="scenarios-grid" class="scenarios-grid"></div>
     </section>
@@ -129,6 +136,8 @@
               <select id="f-mode">
                 <option value="mock">mock</option>
                 <option value="proxy">proxy</option>
+                <option value="sse">sse</option>
+                <option value="ws">ws</option>
                 <option value="off">off</option>
               </select>
             </label>
@@ -151,6 +160,24 @@
             <label class="span-3">Conditional <code>when</code> <input id="f-when" type="text" placeholder='req.body.amount > 10000 && req.headers["x-tenant"] == "store-a"' /></label>
             <label class="span-3">Match Headers (JSON object) <textarea id="f-match-headers" rows="2" placeholder='{"x-api-key": "*"}'></textarea></label>
           </div>
+
+          <details id="sec-request-contract" class="collapsible">
+            <summary><h3>Request Contract (<code>## Request</code>)</h3></summary>
+            <div class="form-grid">
+              <label>Validate Mode
+                <select id="f-req-validate">
+                  <option value="">(none / disabled)</option>
+                  <option value="warn">warn</option>
+                  <option value="strict">strict</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label>Error Status <input id="f-req-error-status" type="number" min="400" max="599" placeholder="400" /></label>
+              <label class="span-3">Header Rules (JSON object) <textarea id="f-req-headers" rows="2" class="mono" placeholder='{"x-api-key": {"type": "string", "required": true}}'></textarea></label>
+              <label class="span-3">Query Rules (JSON object) <textarea id="f-req-query" rows="2" class="mono" placeholder='{"currency": {"type": "string", "enum": ["USD", "BRL"]}}'></textarea></label>
+              <label class="span-3">Body Rules (JSON object, dot-notation) <textarea id="f-req-body" rows="4" class="mono" placeholder='{"amount": {"type": "integer", "required": true, "min": 1}}'></textarea></label>
+            </div>
+          </details>
 
           <h3>Proxy (used when mode=proxy or bypass)</h3>
           <div class="form-grid">
@@ -183,6 +210,15 @@
             </label>
           </div>
 
+          <details id="sec-stream" class="collapsible">
+            <summary><h3>Stream (<code>## Stream</code> for mode=sse / mode=ws)</h3></summary>
+            <div class="form-grid">
+              <label class="span-3">Stream Spec (JSON object)
+                <textarea id="f-stream-json" rows="6" class="mono" placeholder='{"heartbeat":"15s","events":[{"event":"ping","type":"json","data":{"ok":true}}]}'></textarea>
+              </label>
+            </div>
+          </details>
+
           <div class="section-header">
             <h3>Chain (Async Webhooks)</h3>
             <button type="button" id="btn-add-step" class="btn btn-sm">+ Add Step</button>
@@ -201,6 +237,30 @@
         </div>
       </div>
     </aside>
+  </div>
+
+  <!-- SCENARIO UPLOAD MODAL -->
+  <div id="import-scenario-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Upload Scenario (.md / .zip)</h2>
+      <p class="muted">Upload one or more <code>.md</code> route files or a <code>.zip</code> bundle (including multi-scenario <code>scenarios/&lt;name&gt;/*.md</code> archives) directly into runtime.</p>
+      <div id="import-scenario-error" class="alert-error hidden" style="margin:8px 0"></div>
+      <form id="import-scenario-form" class="modal-form">
+        <label>Scenario Name <span class="muted">(optional for <code>.zip</code> with <code>scenarios/&lt;name&gt;/</code>)</span>
+          <input id="import-scenario-name" type="text" placeholder="e.g. checkout-timeout" />
+        </label>
+        <label>Files (<code>.md</code> or <code>.zip</code>)
+          <input id="import-scenario-files" type="file" accept=".md,.zip" multiple required />
+        </label>
+        <label class="checkbox-label">
+          <input id="import-scenario-activate" type="checkbox" /> Activate globally after upload (single scenario)
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-upload-scenario" class="btn">Cancel</button>
+          <button type="submit" class="btn btn-primary">Upload Scenario</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- ADMIN TOKEN LOGIN MODAL -->

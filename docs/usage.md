@@ -261,6 +261,16 @@ curl -X POST http://localhost:4001/_admin/scenarios \
 # Download the full scenario as a ready-to-unzip Markdown bundle (scenarios/<name>/*.md)
 curl -o installment-12x-bug.zip \
   "http://localhost:4001/_admin/scenarios/installment-12x-bug/export?format=zip"
+
+# Upload .md files or a .zip bundle back into runtime (or use "Upload .md / .zip" in the Web UI)
+curl -X POST http://localhost:4001/_admin/scenarios/import \
+  -F "name=checkout-timeout" \
+  -F "activate=true" \
+  -F "files=@./checkout-timeout.md"
+
+curl -X POST "http://localhost:4001/_admin/scenarios/import" \
+  -H "Content-Type: application/zip" \
+  --data-binary @installment-12x-bug.zip
 ```
 
 ### Partial Chain Replay (Starting from a Specific Step)
@@ -348,5 +358,107 @@ When `--admin-token` is set, API clients authenticate with `Authorization: Beare
 Validate all repository `.md` files in CI before deploying:
 
 ```bash
-mockway validate --mocks ./mocks
+mockway validate --mocks ./mocks --strict
 ```
+
+---
+
+## 9. Request Contract Validation (`## Request`)
+
+Add a `## Request` YAML section to any route to validate incoming headers, query parameters, and JSON body fields (including dot-notation like `customer.email`) at runtime:
+
+- `validate: warn` (default when `## Request` is present): adds `X-Mockway-Validation: warn`, logs at `WARN` level, records violations in the Inspector, and proceeds normally.
+- `validate: strict`: returns `error_status` (default `400`) with a flat JSON envelope (`{"error":"request_validation_failed","violations":[...]}`), sets `X-Mockway-Validation: failed`, does **not** trigger `## Chain`, does **not** forward proxy traffic or open streams, and does **not** consume `times`.
+- `validate: off`: keeps the contract for documentation and OpenAPI export without enforcing at runtime.
+- `X-Mock-Bypass: true` skips contract validation.
+
+---
+
+## 10. OpenAPI 3.x & Redoc Import / Export
+
+Generate Markdown routes (including `## Request` contracts and `## Response` examples) from an existing OpenAPI 3.0/3.1 file, URL, or Redoc HTML page:
+
+```bash
+# Import OpenAPI 3.x (YAML/JSON file or http/https URL) + optional 4xx/5xx error scenarios
+mockway import openapi \
+  --input ./openapi.yaml \
+  --out ./mocks \
+  --validate warn \
+  --with-error-scenarios
+
+# Import directly from a Redoc HTML page (embedded state, Redoc.init, or <redoc spec-url>)
+mockway import redoc \
+  --input ./docs.html \
+  --out ./mocks
+
+# Export mocks/ to OpenAPI 3.1 (YAML or JSON) for Redoc / Swagger UI
+mockway export openapi \
+  --mocks ./mocks \
+  --out ./openapi-3.1.yaml \
+  --format yaml \
+  --include-scenarios
+```
+
+You can also download the live OpenAPI 3.1 spec from a running server via the Admin API (or the **OpenAPI 3.1** button in the Web UI):
+
+```bash
+curl "http://localhost:4001/_admin/export/openapi?format=yaml&include_scenarios=true"
+```
+
+### Hurl (`.hurl`) Single-File Import & Export (with `## Chain`)
+
+Hurl files naturally describe sequential HTTP requests, captures, and assertions. Mockway supports importing and exporting single `.hurl` files:
+
+```bash
+# Import a .hurl file: entry #1 becomes the route (## Request + ## Response),
+# entries #2..N become ## Chain steps (translating [Captures] into {{res.body.*}} / {{steps.<id>.body.*}})
+mockway import hurl \
+  --input ./payments-flow.hurl \
+  --out ./mocks \
+  --mode chain \
+  --route-id payments-flow
+
+# Or generate one standalone .md route per Hurl entry
+mockway import hurl --input ./collection.hurl --out ./mocks --mode routes
+
+# Export a single route (with its ## Chain) or the entire mocks/ folder to one .hurl file
+mockway export hurl \
+  --mocks ./examples/mocks \
+  --route payments-create \
+  --base-url http://localhost:4000 \
+  --out ./payments-create.hurl
+
+# Or export via Admin API (also available via "Copy .hurl" in the Web UI)
+curl "http://localhost:4001/_admin/export/hurl?route=payments-create&base_url=http://localhost:4000"
+```
+
+---
+
+## 11. Optional SQLite Runtime Persistence (`--state-db`)
+
+By default, runtime routes, runtime scenarios, and active scenario selection live in memory. Pass `--state-db` (or `MOCKWAY_STATE_DB`) to persist runtime state across restarts in a pure-Go SQLite database (`CGO_ENABLED=0`, WAL mode):
+
+```bash
+mockway serve \
+  --mocks ./examples/mocks \
+  --state-db ./data/mockway-state.db
+```
+
+- Preserves runtime routes/overrides (including `remaining_times` and absolute `expires_at`), runtime scenarios, active scenario, and runtime fallback proxy overrides across restarts and `--watch` reloads.
+- Explicit `--scenario` or `--fallback-proxy` CLI flags take precedence on startup and synchronize the database.
+- `POST /_admin/runtime/reset` clears persisted runtime state as well.
+
+---
+
+## 12. Mocked SSE & WebSocket Endpoints (`mode: sse` / `mode: ws`)
+
+Define streaming routes using `mode: sse` or `mode: ws` with a `## Stream` YAML section (see [`examples/mocks/default/payments/events-sse.md`](../examples/mocks/default/payments/events-sse.md) and [`examples/mocks/default/realtime/chat-ws.md`](../examples/mocks/default/realtime/chat-ws.md)):
+
+```bash
+# Consume the example SSE payment lifecycle stream
+curl -N -H "X-Api-Key: demo-key" http://localhost:4000/v1/payments/pay_123/events
+```
+
+- Both SSE and WebSocket routes run `## Request` contract validation **before** sending SSE headers or upgrading to HTTP `101`.
+- Graceful shutdown closes active SSE connections cleanly and sends WebSocket `1001 Going Away`.
+- A bounded transcript (capped at `inspector.max_body_bytes`) is recorded into the Inspector upon stream closure.

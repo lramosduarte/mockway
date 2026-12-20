@@ -74,8 +74,8 @@ Preserve these invariants across all changes:
   - `internal/ui/` — embedded browser UI assets via `//go:embed`.
 - **Testing**:
   - Write table-driven unit tests for parser, matcher, template engine, `when` expressions, layered store, and chain executor.
-  - Write end-to-end integration tests with `httptest.Server` covering mock → async webhook chain, `times: N` overrides, `X-Mock-Scenario` header isolation, proxy bypass, and W3C `traceparent` propagation.
-  - Run `go test -race ./...` and `go vet ./...` before completing any code change.
+  - Write end-to-end integration tests with `httptest.Server` under `internal/integration/` gated by `//go:build integration` covering mock → async webhook chain, `times: N` overrides, `X-Mock-Scenario` header isolation, proxy bypass, and W3C `traceparent` propagation.
+  - Run `go test -race ./...`, `go test -race -tags=integration ./internal/integration/...`, and `go vet -tags=integration ./...` before completing any code change.
 
 ## Contribution Workflow
 

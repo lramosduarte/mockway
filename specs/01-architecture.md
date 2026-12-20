@@ -16,8 +16,8 @@
 ### Architectural Constraints
 - **Single binary**: the Web UI is embedded via `//go:embed` — no desktop UI, no Node runtime in production.
 - **API-first**: every UI capability is backed by the Admin API (`/_admin/*`).
-- **Zero mandatory external dependencies**: starts with just a `mocks/` directory (or no directory at all in pure runtime mode).
-- **Graceful shutdown**: on `SIGINT`/`SIGTERM`, stops accepting new connections, drains in-flight HTTP requests, and cancels/drains active webhook chains within `--shutdown-timeout` (default `10s`).
+- **Zero mandatory external dependencies**: starts with just a `mocks/` directory (or no directory at all in pure runtime mode). Optional persistence (`--state-db`) and WebSocket mocking use pure-Go libraries (`modernc.org/sqlite`, `github.com/coder/websocket`) to keep `CGO_ENABLED=0` static builds intact.
+- **Graceful shutdown**: on `SIGINT`/`SIGTERM`, stops accepting new connections, drains in-flight HTTP requests, closes active SSE/WebSocket streams (sending WebSocket `1001 Going Away`), flushes optional SQLite state writes, and cancels/drains active webhook chains within `--shutdown-timeout` (default `10s`).
 
 ---
 
@@ -110,21 +110,25 @@ For interactive debugging, all events (including full headers, bodies, and step-
 mockway/
 ├── cmd/
 │   └── mockway/
-│       └── main.go              # CLI subcommands (serve, validate, list), flags, wiring, graceful shutdown
+│       └── main.go              # CLI subcommands (serve, validate, list, import, export, version), flags, wiring, graceful shutdown
 ├── internal/
-│   ├── domain/                  # Pure models (Route, Match, Response, ChainStep, Scenario, Event, AuditEvent, Config)
+│   ├── domain/                  # Pure models (Route, Match, RequestSpec, Response, StreamSpec, ChainStep, Scenario, Event, AuditEvent, Config)
 │   ├── parser/                  # .md parser & serializer ↔ domain.Route + _config.yaml loader
+│   ├── validator/               # Runtime ## Request contract validator (strict/warn/off)
+│   ├── openapi/                 # OpenAPI 3.x & Redoc importer + OpenAPI 3.1 exporter
+│   ├── hurl/                    # Hurl (.hurl) importer & single-file exporter (with ## Chain mapping)
 │   ├── template/                # {{...}} template engine + JSON-aware interpolation + helpers
 │   ├── expr/                    # Safe compilation & evaluation of boolean `when` expressions
-│   ├── store/                   # Thread-safe layered store (default, scenarios, runtime, TTL/times)
+│   ├── store/                   # Thread-safe layered store (default, scenarios, runtime, TTL/times) + StateBackend hook
+│   ├── state/                   # Optional pure-Go SQLite StateBackend (--state-db, modernc.org/sqlite)
 │   ├── matcher/                 # Route matching (params, wildcards, headers/query/body_json/when) & tie-breaking
 │   ├── proxy/                   # httputil.ReverseProxy, path rewrite, conditional bypass & traffic capture
 │   ├── chain/                   # Async webhook executor, delays, retries, auth presets/HMAC & OTEL child spans
 │   ├── inspector/               # Ring buffer (traffic, chain, audit), SSE pub/sub & optional JSONL sink
 │   ├── logging/                 # log/slog setup, trace_id/span_id enrichment & header redaction
 │   ├── telemetry/               # OTEL TracerProvider, W3C TraceContext/Baggage propagators & OTLP exporter
-│   ├── server/                  # Data Plane HTTP handler (orchestrates matcher, store, mock, proxy, chain)
-│   ├── admin/                   # Admin API handlers, SSE stream & audit recording
+│   ├── server/                  # Data Plane HTTP handler (mock, proxy, validation, SSE & WebSocket streams, chain dispatch)
+│   ├── admin/                   # Admin API handlers, OpenAPI export, SSE stream & audit recording
 │   ├── watcher/                 # Optional file watcher (--watch) for local hot-reload
 │   └── ui/                      # Embedded HTML/CSS/JS assets via //go:embed
 ├── specs/                       # Normative specifications (this directory)
@@ -161,6 +165,15 @@ mockway validate --mocks ./mocks [--strict]
 
 # 4. List discovered default routes and scenarios
 mockway list --mocks ./mocks [--format table|json]
+
+# 5. Import OpenAPI 3.x, Redoc HTML, or Hurl (.hurl) into Markdown mocks
+mockway import openapi --input ./openapi.yaml --out ./mocks [--validate warn|strict|off] [--with-error-scenarios] [--overwrite] [--dry-run]
+mockway import redoc --input ./docs.html --out ./mocks [--validate warn|strict|off] [--with-error-scenarios] [--overwrite] [--dry-run]
+mockway import hurl --input ./flow.hurl --out ./mocks [--mode chain|routes] [--route-id my-flow] [--validate warn|strict|off] [--overwrite] [--dry-run]
+
+# 6. Export Markdown mocks into an OpenAPI 3.1 document or a single Hurl (.hurl) file
+mockway export openapi --mocks ./mocks [--out ./openapi.yaml] [--format yaml|json] [--include-scenarios] [--title "Mockway API"]
+mockway export hurl --mocks ./mocks [--route <id>] [--out ./flow.hurl] [--base-url http://localhost:4000] [--scenario <name>]
 ```
 
 ### Flags & Environment Variables (`serve`)
@@ -168,6 +181,7 @@ mockway list --mocks ./mocks [--format table|json]
 | CLI Flag | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
 | `--mocks` | `MOCKWAY_MOCKS_DIR` | `""` | Path to mocks directory (`default/`, `scenarios/`, `_config.yaml`). Empty = pure runtime mode. |
+| `--state-db` | `MOCKWAY_STATE_DB` | `""` | Optional SQLite file path to persist runtime routes, runtime scenarios, active scenario, and runtime fallback proxy overrides across restarts. |
 | `--host` | `MOCKWAY_HOST` | `0.0.0.0` | HTTP bind interface |
 | `--port` | `MOCKWAY_PORT` | `4000` | Data Plane port (or unified port when `--single-port` is enabled) |
 | `--admin-port` | `MOCKWAY_ADMIN_PORT` | `4001` | Control Plane port (ignored when `--single-port` is enabled) |
@@ -240,8 +254,14 @@ EXPOSE 8080
 - [x] Partial chain replay (starting from a specific step).
 
 ### Phase 3 — Contract Validation, OpenAPI/Redoc & Extensions (`v0.3`)
-- [ ] `## Request` contract validation (`type`, `required`, `min`/`max`, `min_length`/`max_length`, `enum`, `format`, `pattern`) with `strict`, `warn`, and `off` runtime modes.
-- [ ] OpenAPI 3.x & Redoc importer (`mockway import openapi` / `mockway import redoc`) generating `default/` `.md` routes (including `## Request` schemas and `## Response` examples) and optional error `scenarios/`.
-- [ ] OpenAPI 3.1 exporter (`mockway export openapi`) generating specs directly from `mocks/` for Redoc/Swagger viewing.
-- [ ] Optional SQLite persistence for runtime state (`--state-db`).
-- [ ] Mocked SSE / WebSocket endpoints on the Data Plane.
+- [x] `## Request` contract validation (`type`, `required`, `min`/`max`, `min_length`/`max_length`, `enum`, `format`, `pattern`) with `strict`, `warn`, and `off` runtime modes.
+- [x] OpenAPI 3.x & Redoc importer (`mockway import openapi` / `mockway import redoc`) generating `default/` `.md` routes (including `## Request` schemas and `## Response` examples) and optional error `scenarios/`.
+- [x] OpenAPI 3.1 exporter (`mockway export openapi` and `GET /_admin/export/openapi`) generating specs directly from `mocks/` for Redoc/Swagger viewing.
+- [x] Hurl (`.hurl`) single-file importer & exporter (`mockway import hurl`, `mockway export hurl`, and `GET /_admin/export/hurl`) preserving request contracts, captures, and sequential `## Chain` steps.
+- [x] Optional SQLite persistence for runtime state (`--state-db`).
+- [x] Mocked SSE / WebSocket endpoints on the Data Plane.
+- [x] Runtime scenario upload/import via Admin API (`POST /_admin/scenarios` Markdown + `POST /_admin/scenarios/import` `.md`/`.zip`) and embedded Web UI.
+
+### Next Planned Features (`WIP — Under Review`)
+Instead of numbered phases, upcoming capabilities are tracked as standalone design proposals in [`07-planned-features.md`](./07-planned-features.md):
+- [ ] **Visual Scenario Request Graph & Flow Preview** (`WIP — Under Review`) — scenario-wide & effective topology graph (Mermaid / interactive SVG) showing overrides, `## Request` gates, `proxy`/`sse`/`ws`, and `## Chain` branches.

@@ -71,18 +71,36 @@ func ParseMarkdown(raw []byte, defaultID string) (*domain.Route, error) {
 	route.Match.Method = strings.ToUpper(strings.TrimSpace(route.Match.Method))
 	route.Match.Path = strings.TrimSpace(route.Match.Path)
 
-	desc, respSection, chainSection, hasResp := splitSections(rest)
-	route.Description = strings.TrimSpace(desc)
-	route.HasResponse = hasResp
+	secs := splitSections(rest)
+	route.Description = strings.TrimSpace(secs.description)
+	route.HasRequest = secs.hasRequest
+	route.HasResponse = secs.hasResponse
+	route.HasStream = secs.hasStream
 
-	if hasResp {
-		if err := parseResponseSection(respSection, &route.Response); err != nil {
+	if secs.hasRequest {
+		reqSpec, err := parseRequestSection(secs.request)
+		if err != nil {
+			return nil, fmt.Errorf("## Request: %w", err)
+		}
+		route.Request = reqSpec
+	}
+
+	if secs.hasResponse {
+		if err := parseResponseSection(secs.response, &route.Response); err != nil {
 			return nil, fmt.Errorf("## Response: %w", err)
 		}
 	}
 
-	if chainSection != "" {
-		steps, err := parseChainSection(chainSection)
+	if secs.hasStream {
+		streamSpec, err := parseStreamSection(secs.stream)
+		if err != nil {
+			return nil, fmt.Errorf("## Stream: %w", err)
+		}
+		route.Stream = streamSpec
+	}
+
+	if secs.chain != "" {
+		steps, err := parseChainSection(secs.chain)
 		if err != nil {
 			return nil, fmt.Errorf("## Chain: %w", err)
 		}
@@ -112,9 +130,21 @@ func splitFrontmatter(text string) (string, string, error) {
 	return fm, rest, nil
 }
 
-func splitSections(body string) (description, responseSec, chainSec string, hasResponse bool) {
+type parsedSections struct {
+	description string
+	request     string
+	response    string
+	stream      string
+	chain       string
+	hasRequest  bool
+	hasResponse bool
+	hasStream   bool
+}
+
+func splitSections(body string) parsedSections {
 	lines := strings.Split(body, "\n")
-	var descLines, respLines, chainLines []string
+	var descLines, reqLines, respLines, streamLines, chainLines []string
+	var out parsedSections
 	current := "desc"
 	inFence := false
 	fenceChar := byte(0)
@@ -135,9 +165,17 @@ func splitSections(body string) (description, responseSec, chainSec string, hasR
 		if !inFence && strings.HasPrefix(trimmed, "## ") {
 			heading := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")))
 			switch heading {
+			case "request":
+				current = "request"
+				out.hasRequest = true
+				continue
 			case "response":
 				current = "response"
-				hasResponse = true
+				out.hasResponse = true
+				continue
+			case "stream":
+				current = "stream"
+				out.hasStream = true
 				continue
 			case "chain":
 				current = "chain"
@@ -148,17 +186,54 @@ func splitSections(body string) (description, responseSec, chainSec string, hasR
 		switch current {
 		case "desc":
 			descLines = append(descLines, line)
+		case "request":
+			reqLines = append(reqLines, line)
 		case "response":
 			respLines = append(respLines, line)
+		case "stream":
+			streamLines = append(streamLines, line)
 		case "chain":
 			chainLines = append(chainLines, line)
 		}
 	}
 
-	return strings.Join(descLines, "\n"),
-		strings.Join(respLines, "\n"),
-		strings.Join(chainLines, "\n"),
-		hasResponse
+	out.description = strings.Join(descLines, "\n")
+	out.request = strings.Join(reqLines, "\n")
+	out.response = strings.Join(respLines, "\n")
+	out.stream = strings.Join(streamLines, "\n")
+	out.chain = strings.Join(chainLines, "\n")
+	return out
+}
+
+func parseRequestSection(sec string) (*domain.RequestSpec, error) {
+	blocks := extractCodeBlocks(sec)
+	for _, blk := range blocks {
+		lang := strings.ToLower(strings.TrimSpace(blk.Lang))
+		if lang == "yaml" || lang == "yml" {
+			var spec domain.RequestSpec
+			if err := yaml.Unmarshal([]byte(blk.Content), &spec); err != nil {
+				return nil, fmt.Errorf("invalid request contract YAML: %w", err)
+			}
+			spec.Validate = strings.ToLower(strings.TrimSpace(spec.Validate))
+			return &spec, nil
+		}
+	}
+	return &domain.RequestSpec{}, nil
+}
+
+func parseStreamSection(sec string) (*domain.StreamSpec, error) {
+	blocks := extractCodeBlocks(sec)
+	for _, blk := range blocks {
+		lang := strings.ToLower(strings.TrimSpace(blk.Lang))
+		if lang == "yaml" || lang == "yml" {
+			var spec domain.StreamSpec
+			if err := yaml.Unmarshal([]byte(blk.Content), &spec); err != nil {
+				return nil, fmt.Errorf("invalid stream YAML: %w", err)
+			}
+			return &spec, nil
+		}
+	}
+	return &domain.StreamSpec{}, nil
 }
 
 func parseResponseSection(sec string, resp *domain.ResponseSpec) error {
@@ -359,6 +434,18 @@ func SerializeMarkdown(r *domain.Route) (string, error) {
 		b.WriteString("\n")
 	}
 
+	if r.Request != nil && !r.Request.IsEmpty() {
+		reqBytes, err := marshalYAML(r.Request)
+		if err != nil {
+			return "", err
+		}
+		if len(bytes.TrimSpace(reqBytes)) > 0 {
+			b.WriteString("\n## Request\n\n```yaml\n")
+			b.Write(reqBytes)
+			b.WriteString("```\n")
+		}
+	}
+
 	if r.Mode == domain.ModeMock || r.Response.Status != 0 || r.Response.Body != "" || r.Response.BodyFile != "" || len(r.Response.Headers) > 0 {
 		b.WriteString("\n## Response\n\n")
 		respMeta := r.Response
@@ -387,6 +474,18 @@ func SerializeMarkdown(r *domain.Route) (string, error) {
 				b.WriteString("\n")
 			}
 			b.WriteString(fence + "\n")
+		}
+	}
+
+	if r.Stream != nil && !r.Stream.IsEmpty() {
+		streamBytes, err := marshalYAML(r.Stream)
+		if err != nil {
+			return "", err
+		}
+		if len(bytes.TrimSpace(streamBytes)) > 0 {
+			b.WriteString("\n## Stream\n\n```yaml\n")
+			b.Write(streamBytes)
+			b.WriteString("```\n")
 		}
 	}
 

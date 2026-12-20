@@ -104,7 +104,7 @@ func MatchRoute(route *domain.Route, req *RequestData, isRuntime bool) (MatchRes
 			return MatchResult{}, false
 		}
 		for dotPath, want := range route.Match.BodyJSON {
-			got, found := lookupJSONPath(req.BodyJSON, dotPath)
+			got, found := LookupJSONPath(req.BodyJSON, dotPath)
 			if !found || !jsonValuesEqual(got, want) {
 				return MatchResult{}, false
 			}
@@ -264,7 +264,8 @@ func matchValueRule(actual string, exists bool, rule string) bool {
 	return exists && actual == rule
 }
 
-func lookupJSONPath(root map[string]any, dotPath string) (any, bool) {
+// LookupJSONPath resolves a dot-notation path (including numeric array indexes) in a JSON object.
+func LookupJSONPath(root map[string]any, dotPath string) (any, bool) {
 	parts := strings.Split(dotPath, ".")
 	var cur any = root
 	for _, part := range parts {

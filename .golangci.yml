@@ -1,0 +1,30 @@
+version: "2"
+
+run:
+  timeout: 5m
+  build-tags:
+    - integration
+
+linters:
+  default: standard
+  enable:
+    - gosec
+    - misspell
+  disable:
+    - errcheck
+  settings:
+    gosec:
+      excludes:
+        - G104 # Unhandled errors on best-effort response writes / closes
+        - G107 # User-configured HTTP URLs (proxy, webhook chains, OpenAPI/Redoc import)
+        - G115 # Bounded integer conversions (SQLite revisions, WebSocket close codes)
+        - G301 # 0755 directory permissions for Git-tracked mock directories
+        - G304 # User-supplied file paths via CLI flags (--mocks, --input, --out, --state-db)
+        - G306 # 0644 file permissions for Git-tracked Markdown/OpenAPI/Hurl files
+    misspell:
+      locale: US
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec

@@ -59,10 +59,14 @@ Returns an operational summary of the running server.
 **Response `200 OK`:**
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "uptime_seconds": 1432,
   "mocks_dir": "./examples/mocks",
   "auth_enabled": false,
+  "state_db": {
+    "enabled": false,
+    "path": ""
+  },
   "active_scenario": "",
   "routes": {
     "default": 4,
@@ -138,7 +142,7 @@ Lists all effective routes.
 
 **Optional query params:**
 - `layer`: `default` | `scenario` | `overridden` | `runtime`
-- `mode`: `mock` | `proxy` | `off`
+- `mode`: `mock` | `proxy` | `off` | `sse` | `ws`
 - `tag`: filter by tag
 - `q`: substring search across `id`, `name`, and `match.path`
 
@@ -161,6 +165,9 @@ Lists all effective routes.
         "when": ""
       },
       "response_status": 202,
+      "has_request_contract": true,
+      "validate_mode": "warn",
+      "has_stream": false,
       "has_chain": true,
       "chain_steps": 2,
       "has_proxy": true,
@@ -173,7 +180,7 @@ Lists all effective routes.
 ```
 
 ### `GET /_admin/routes/:id`
-Returns the full route definition (including `response`, `chain`, `proxy`, `description`, serialized `markdown`, and — when `layer == "overridden"` — the underlying `original` route).
+Returns the full route definition (including `request`, `response`, `stream`, `chain`, `proxy`, `description`, serialized `markdown`, and — when `layer == "overridden"` — the underlying `original` route).
 
 ### `POST /_admin/routes`
 Creates a route in the **Runtime** layer (or overrides an existing `default`/scenario route with the same `id`).
@@ -225,7 +232,7 @@ Creates a route in the **Runtime** layer (or overrides an existing `default`/sce
 Updates or creates a Runtime override specifically for `:id` (accepts `application/json` or `text/markdown`).
 
 ### `PATCH /_admin/routes/:id/mode`
-Quickly toggles a route's execution mode at runtime (if the route is `default`, creates a minimal Runtime override changing only `mode` and optionally `proxy.target`).
+Quickly toggles a route's execution mode at runtime (`mock`, `proxy`, `off`, `sse`, or `ws`; if the route is `default`, creates a minimal Runtime override changing only `mode` and optionally `proxy.target`).
 
 **Request:**
 ```json
@@ -309,7 +316,7 @@ Lists all available scenarios (disk and runtime).
 Returns details and routes belonging to scenario `:name`.
 
 ### `POST /_admin/scenarios`
-Creates a runtime scenario (either by snapshotting the current Runtime layer or supplying explicit routes).
+Creates a runtime scenario by snapshotting the current Runtime layer, supplying explicit JSON routes, supplying Markdown files (`files: {"a.md": "---\n..."}` or `markdown: "---\n..."`), or posting `Content-Type: text/markdown` directly with `?name=<scenario>`.
 
 **Request (snapshot current overrides):**
 ```json
@@ -319,7 +326,38 @@ Creates a runtime scenario (either by snapshotting the current Runtime layer or 
   "clear_runtime": false
 }
 ```
+**Request (inline Markdown files):**
+```json
+{
+  "name": "checkout-timeout",
+  "files": {
+    "create.md": "---\nid: payments-create\nmatch:\n  method: POST\n  path: /v1/payments/:merchantId\n---\n## Response\n```yaml\nstatus: 504\n```"
+  }
+}
+```
 **Response:** `201 Created`.
+
+### `POST /_admin/scenarios/import`
+Imports one or more runtime scenarios directly from uploaded `.md` route files or a `.zip` bundle (symmetrical to `GET /_admin/scenarios/:name/export?format=zip`).
+
+- **`Content-Type: multipart/form-data`**: accepts `files` (or `file`) containing one or more `.md` or `.zip` files, plus optional form fields `name` (scenario name override) and `activate=true`.
+- **`Content-Type: application/zip`**: accepts a raw `.zip` archive directly (with optional `?name=<scenario>&activate=true`).
+- Archives structured as `scenarios/<scenario-name>/*.md` automatically import all contained scenarios in one atomic request (validated before mutating state).
+
+**Response `201 Created`:**
+```json
+{
+  "imported": [
+    {
+      "name": "checkout-timeout",
+      "source": "runtime",
+      "routes_count": 2,
+      "route_ids": ["payments-create", "payments-get"]
+    }
+  ],
+  "active": ""
+}
+```
 
 ### `POST /_admin/scenarios/:name/activate`
 Activates scenario `:name` globally. Returns `200 OK` (or `404` if not found).
@@ -335,6 +373,30 @@ Exports all routes in the scenario as Markdown.
 
 - **Default (`format=json` or omitted):** returns JSON (`{"scenario": "...", "files": {"create-payment.md": "---\n..."}}`).
 - **ZIP bundle (`?format=zip` or `Accept: application/zip`):** returns `Content-Type: application/zip` with `Content-Disposition: attachment; filename="<name>.zip"` containing `scenarios/<name>/<file>.md` files ready to extract directly into a repository `mocks/` folder.
+
+### `GET /_admin/export/openapi`
+Exports the current routes (defaults + optional scenarios) as an **OpenAPI 3.1.0** specification ready for Redoc or Swagger UI.
+
+**Optional query params:**
+- `format`: `yaml` (default) | `json`
+- `include_scenarios`: `true` | `false` (default `true`)
+- `scenario`: export a specific scenario name (optional)
+- `title`: OpenAPI `info.title` override (optional)
+
+**Response `200 OK`:**
+- `Content-Type: application/yaml; charset=utf-8` (or `application/json; charset=utf-8` when `format=json`).
+
+### `GET /_admin/export/hurl`
+Exports a single route (or all active effective routes) into a single **Hurl (`.hurl`)** file, including `## Request` sample payloads, response expectations, automatic `[Captures]`, and sequential `## Chain` entries.
+
+**Optional query params:**
+- `route`: export a single route ID (optional; omits to export all non-`off` routes)
+- `base_url`: base URL used for Data Plane requests (default `http://localhost:4000`, or `{{base_url}}` when omitted)
+- `scenario`: export routes from a specific scenario (optional)
+- `include_chains`: `true` (default) | `false`
+
+**Response `200 OK`:**
+- `Content-Type: text/plain; charset=utf-8` with `Content-Disposition: attachment; filename="<name>.hurl"`.
 
 ---
 

@@ -20,6 +20,7 @@ type Context struct {
 	Req   map[string]any
 	Res   map[string]any
 	Steps map[string]any
+	Msg   map[string]any
 	Trace map[string]any
 	Env   map[string]string
 	Now   func() time.Time
@@ -110,7 +111,7 @@ func validateExpr(expr string) error {
 func isValidPathRoot(path string) bool {
 	parts := strings.SplitN(path, ".", 2)
 	switch parts[0] {
-	case "req", "res", "steps", "trace", "env":
+	case "req", "res", "steps", "msg", "trace", "env":
 		return true
 	default:
 		return false
@@ -276,6 +277,8 @@ func resolvePath(path string, ctx *Context) any {
 		cur = ctx.Res
 	case "steps":
 		cur = ctx.Steps
+	case "msg":
+		cur = ctx.Msg
 	case "trace":
 		cur = ctx.Trace
 	case "env":

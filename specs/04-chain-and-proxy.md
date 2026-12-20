@@ -117,7 +117,26 @@ The Inspector stores all observable events in a thread-safe ring buffer (default
 ### 3.1 Event Schemas
 
 #### A) Traffic Event (`type: "traffic"`)
-Emitted for **100% of Data Plane requests** (`mock`, `proxy`, `bypass`, or `unmatched`).
+Emitted for **100% of Data Plane requests** (`mock`, `proxy`, `bypass`, `sse`, `ws`, or `unmatched`).
+
+When `## Request` validation runs on the matched route (`validate: strict` or `warn`), `TrafficEvent` includes an optional `validation` object:
+```json
+"validation": {
+  "mode": "warn",
+  "valid": false,
+  "violations": [
+    { "in": "body", "field": "amount", "rule": "min", "message": "must be >= 1" }
+  ]
+}
+```
+OTEL spans on the Data Plane also record `mockway.validation.mode`, `mockway.validation.valid`, and `mockway.validation.violations_count`.
+
+### 2.3 Mocked SSE & WebSocket Streams (`mode: sse` / `mode: ws`)
+- **Validation first**: `## Request` contract validation executes before writing SSE headers or accepting a WebSocket upgrade; in `strict` mode, invalid requests receive the configured HTTP error status (`400`/`422`) instead of `200 text/event-stream` or `101 Switching Protocols`.
+- **SSE (`mode: sse`)**: sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, `X-Accel-Buffering: no`, route response headers, and `X-Mockway-*` headers; uses per-write deadlines via `http.ResponseController` to avoid hanging goroutines; supports `events`, `delay`, `when`, `loop`, `heartbeat` (`: keep-alive\n\n`), and `close_after`.
+- **WebSocket (`mode: ws`)**: negotiates upgrade via `github.com/coder/websocket` (pure-Go, `CGO_ENABLED=0`), enforces `SetReadLimit(inspector.max_body_bytes)`, runs `on_connect`, evaluates `on_message` rules sequentially on incoming frames, and sends periodic `Ping` heartbeats when configured.
+- **Graceful shutdown**: active streams are tracked in a `DataPlane` `sync.WaitGroup` and observe `shutdownCtx`; SSE streams exit cleanly and WebSocket connections send `1001 Going Away` before closing.
+- **Observability & Inspector**: stream open is logged via `slog` (`stream_open`); on stream close, a single `TrafficEvent` (`mode: "sse"` or `"ws"`, status `200` or `101`) is recorded in the Inspector with a bounded transcript capped at `inspector.max_body_bytes` (`truncated: true` if exceeded). OTEL spans attach `mockway.sse.events_sent`, `mockway.sse.disconnect_reason` (SSE) or `mockway.ws.frames_in`, `mockway.ws.frames_out`, `mockway.ws.close_code` (WS).
 
 ```json
 {

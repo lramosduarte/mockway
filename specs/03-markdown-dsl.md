@@ -1,6 +1,6 @@
 # 03 — Markdown DSL Specification (`.md`)
 
-> **Normative specification (v0.1)** for **mockway** `.md` route definition files.
+> **Normative specification (v0.3)** for **mockway** `.md` route definition files.
 > Serves simultaneously as the **Go parser & validator contract** (`internal/parser`, `mockway validate`) and as the **official authoring reference** for generating user documentation.
 
 ---
@@ -24,19 +24,21 @@ Each `.md` file in **mockway** defines **exactly one route** (`Route`) — inclu
 
 ## 2. Document Structure (Formal Grammar)
 
-Every `.md` file consists of up to **4 zones**, in order:
+Every `.md` file consists of up to **5 zones**, in order:
 
 ```text
 Document   := Frontmatter
               Description?
               RequestSection?
               ResponseSection?
+              StreamSection?
               ChainSection?
 
 Frontmatter     := "---\n" YAMLContent "---\n"
-Description     := Free-form Markdown text before the first reserved section ("## Request", "## Response", or "## Chain")
-RequestSection  := "## Request" "\n" YamlBlock                     # optional (planned for Phase 3)
+Description     := Free-form Markdown text before the first reserved section ("## Request", "## Response", "## Stream", or "## Chain")
+RequestSection  := "## Request" "\n" YamlBlock                     # optional contract validation
 ResponseSection := "## Response" "\n" (YamlBlock)? (PayloadBlock)?
+StreamSection   := "## Stream" "\n" YamlBlock                      # used when mode is "sse" or "ws"
 ChainSection    := "## Chain" "\n" StepSection+
 StepSection     := "### " StepTitle "\n" YamlBlock (PayloadBlock)?
 ```
@@ -44,7 +46,7 @@ StepSection     := "### " StepTitle "\n" YamlBlock (PayloadBlock)?
 ### Structural Parsing Rules
 1. **Mandatory Frontmatter**: the file **must** begin on line 1 with `---`, followed by valid YAML, closed by `---`.
 2. **Reserved Level-2 Headings (`##`)**:
-   - Only `## Request` (Phase 3), `## Response`, and `## Chain` carry executable semantics (matched *case-insensitively*, ignoring surrounding whitespace).
+   - Only `## Request`, `## Response`, `## Stream`, and `## Chain` carry executable semantics (matched *case-insensitively*, ignoring surrounding whitespace).
    - Any other Markdown content or headings outside those reserved sections are treated as **human documentation** and stored in `route.description` (displayed in the Web UI).
 3. **Fenced Code Blocks**:
    - Delimited by 3 or more backticks (```` ``` ````) or tildes (`~~~`). If a payload itself contains ```` ``` ````, wrap it in 4 backticks (````` ```` `````).
@@ -65,7 +67,7 @@ StepSection     := "### " StepTitle "\n" YamlBlock (PayloadBlock)?
 ---
 id: payments-create              # string (optional)
 name: Create payment             # string (optional)
-mode: mock                       # "mock" | "proxy" | "off" (default: "mock")
+mode: mock                       # "mock" | "proxy" | "off" | "sse" | "ws" (default: "mock")
 priority: 0                      # int (default: 0; higher wins)
 tags: [payments, webhooks]       # []string (optional)
 times: 0                         # int >= 0 (default: 0 = unlimited; runtime use)
@@ -96,7 +98,7 @@ match:                           # object (required)
 | --- | --- | --- | --- | --- |
 | `id` | `string` | No | Relative path without `.md` (e.g., `payments/create`) | Regex `^[a-zA-Z0-9][a-zA-Z0-9._/-]*$`. Unique within the same layer/scenario. Used as override key across `default/`, `scenarios/`, and runtime. |
 | `name` | `string` | No | Value of `id` | Human-readable display name for UI and Inspector. |
-| `mode` | `enum` | No | `mock` | Allowed values: `mock`, `proxy`, `off`. |
+| `mode` | `enum` | No | `mock` | Allowed values: `mock`, `proxy`, `off`, `sse`, `ws`. |
 | `priority` | `int` | No | `0` | Explicit tie-breaker within the same layer; higher wins. |
 | `tags` | `[]string` | No | `[]` | Free-form labels for filtering in UI and API. |
 | `times` | `int` | No | `0` | `0` = unlimited. If `> 0` (in runtime), decrements atomically per match and evicts at `0`. |
@@ -138,13 +140,13 @@ Used when `mode: proxy` or when a request carries the bypass header (`X-Mock-Byp
 
 ---
 
-## 3.5 `## Request` Section Reference — Contract Validation (Planned: Phase 3)
+## 3.5 `## Request` Section Reference — Contract Validation
 
 An optional `## Request` section declares expected field types, numeric/length ranges, enums, and formats for incoming `headers`, `query`, and JSON `body` fields. This maps 1-to-1 to OpenAPI 3.x / Redoc schemas so specs can be imported automatically and contracts enforced at runtime.
 
 ```yaml
-validate: strict          # strict (return 400/422) | warn (log + flag in Inspector) | off (docs only)
-error_status: 422         # HTTP status on strict violation (default: 400)
+validate: strict          # strict (return error_status) | warn (log + flag in Inspector; default) | off (docs only)
+error_status: 422         # HTTP status on strict violation (400..599; default: 400)
 headers:
   x-api-key: { type: string, required: true, min_length: 8 }
 query:
@@ -166,11 +168,25 @@ body:
 | `required` | All | Fails validation when field is absent (`default: false`) |
 | `nullable` | All | Permits explicit JSON `null` (`default: false`) |
 | `enum` | All | Allowed set of literal values |
+| `default` | All | Documentation / OpenAPI export metadata (never mutates incoming requests) |
 | `min` / `max` | `integer`, `number` | Inclusive numeric bounds |
-| `min_length` / `max_length` | `string` | Inclusive character length bounds |
+| `min_length` / `max_length` | `string` | Inclusive UTF-8 rune length bounds |
 | `pattern` | `string` | Go RE2 regular expression |
 | `format` | `string` | `uuid`, `email`, `uri`, `date`, `date-time` |
 | `min_items` / `max_items` | `array` | Inclusive array length bounds |
+| `description` | All | Optional field documentation preserved for OpenAPI export |
+
+### Runtime Contract Validation Semantics
+- **Default mode**: when `## Request` is present and omits `validate`, defaults to `warn`.
+- **Bypass**: skipped completely when the request triggers bypass (`X-Mock-Bypass: true`).
+- **Execution point**: runs after route matching for `mock`, `proxy`, `sse`, and `ws` routes, before forwarding proxy traffic, upgrading/opening a stream, rendering a response, or dispatching `## Chain`.
+- **Body integer checking**: JSON decoding uses `UseNumber()` inside the validator so `1` passes `integer` while `1.0` and `1.5` fail.
+- **Header & query coercion**: `headers` are looked up case-insensitively and `query` case-sensitively; string values are coerced when validating `integer`, `number`, or `boolean`.
+- **Outcomes**:
+  - `validate: off`: validation is skipped (metadata preserved for docs and OpenAPI export).
+  - Valid request: adds response header `X-Mockway-Validation: passed`.
+  - Violations in `warn` mode: adds `X-Mockway-Validation: warn`, logs the traffic event at `WARN` level, attaches `validation` to the Inspector `TrafficEvent`, and continues normal execution (including `proxy`, `sse`/`ws`, and `## Chain`).
+  - Violations in `strict` mode: adds `X-Mockway-Validation: failed`, responds immediately with `error_status` (default `400`) and flat JSON body `{"error":"request_validation_failed","message":"...","violations":[{"in":"body","field":"amount","rule":"min","message":"..."}]}`, does **not** forward proxy traffic, does **not** open SSE/WS streams, does **not** trigger `## Chain`, and does **not** consume `times`.
 
 ---
 
@@ -199,6 +215,75 @@ The fenced code block's language tag determines the default `Content-Type` when 
 | `text` / `txt` / untagged | `text/plain; charset=utf-8` | Yes (text) |
 | `form` | `application/x-www-form-urlencoded` | Yes (text) |
 | `raw` | `application/octet-stream` | **No** (sent verbatim without interpolating `{{...}}`) |
+
+---
+
+## 4.5 `## Stream` Section Reference (`mode: sse` and `mode: ws`)
+
+Used by routes with `mode: sse` (Server-Sent Events) or `mode: ws` (WebSocket). Configured via a single `yaml` code block under `## Stream`.
+
+### Common Fields
+
+| Field | Type | Applies To | Description |
+| --- | --- | --- | --- |
+| `heartbeat` | `duration` | `sse`, `ws` | Periodic keep-alive (`: keep-alive\n\n` for SSE; WebSocket `Ping` frame for WS). |
+| `close_after` | `duration` | `sse`, `ws` | Optional maximum lifetime after which the server closes the stream cleanly. |
+| `loop` | `bool` | `sse` | When `true`, replays `events` cyclically until client disconnect, `close_after`, or server shutdown. |
+| `subprotocols` | `[]string` | `ws` | Accepted WebSocket subprotocols negotiated during upgrade. |
+| `close_code` | `int` | `ws` | WebSocket close status code (`1000`–`4999`, default `1000`) when server initiates close (shutdown always uses `1001`). |
+| `close_reason` | `string` | `ws` | Optional close reason text. |
+
+### SSE Events (`mode: sse`)
+
+```yaml
+heartbeat: 15s
+loop: false
+close_after: 30s
+events:
+  - event: payment.pending
+    id: "{{uuid}}"
+    retry: 3000
+    delay: 100ms
+    type: json
+    data:
+      payment_id: "{{req.params.id}}"
+      status: "PENDING"
+  - event: payment.approved
+    delay: 500ms
+    when: 'req.query.fail != "true"'
+    type: json
+    data:
+      payment_id: "{{req.params.id}}"
+      status: "APPROVED"
+```
+
+- Each item in `events` supports `event`, `id`, `retry` (ms), `delay` (fixed or range), `when` (boolean expression over `{req, trace, env}`), `type` (`json` default if `data` is map/slice, or `text`), and `data` (rendered with `{{...}}` templates).
+- Optional `## Response` headers and `delay` are applied before writing `Content-Type: text/event-stream`.
+
+### WebSocket Hooks (`mode: ws`)
+
+```yaml
+heartbeat: 20s
+close_after: 2m
+subprotocols: ["chat.v1"]
+on_connect:
+  - delay: 50ms
+    type: json
+    data:
+      event: "connected"
+      room: "{{req.params.room}}"
+on_message:
+  - when: 'msg.body.type == "ping"'
+    type: json
+    data:
+      type: "pong"
+      at: "{{now}}"
+  - when: 'msg.raw startsWith "echo:"'
+    echo: true
+```
+
+- `on_connect`: ordered messages sent right after upgrade (`delay`, `type: text|json|binary`, `data`).
+- `on_message`: rules evaluated in order for each incoming client frame with `expr` scope `{req, msg: {raw, type, body}, trace, env}`; the first matching rule executes (sending `data` or echoing the received frame when `echo: true`).
 
 ---
 
@@ -408,7 +493,7 @@ telemetry:
 1. Missing frontmatter, unclosed `---`, or invalid YAML.
 2. Missing or unsupported `match.method`.
 3. Missing `match.path`, missing leading `/`, or `*` wildcard outside the final segment.
-4. `mode` outside `mock | proxy | off`.
+4. `mode` outside `mock | proxy | off | sse | ws`.
 5. Invalid `id` format or **duplicate `id` within the same layer/scenario**.
 6. `mode: proxy` with neither `proxy.target` nor `fallback_proxy.target` configured.
 7. Both `proxy.strip_prefix` and `proxy.rewrite_path` set simultaneously.
@@ -417,12 +502,16 @@ telemetry:
 10. Syntax error or non-boolean return type in `match.when` or `chain[].when`.
 11. Chain step missing `method` or `url`, duplicate step `id` within the same chain, or `auth.type: preset` referencing an undefined preset in `_config.yaml`.
 12. Malformed `{{...}}` template syntax or unknown helper name.
-13. Invalid regular expression in `match.headers` or `match.query` (`~/.../`).
+13. Invalid regular expression in `match.headers`, `match.query` (`~/.../`), or `## Request` `pattern`.
+14. Invalid `## Request` specification (`validate` outside `strict|warn|off`, `error_status` outside `400..599`, unknown `type`/`format`, inverted numeric/length/items bounds).
+15. Invalid `## Stream` specification (invalid `heartbeat`/`close_after`/`delay` duration, invalid `when` expression or template syntax, unsupported `type`, or `close_code` outside `1000..4999`).
 
 ### Warnings
 1. `mode: mock` without a `## Response` section (defaults to `200 OK` with empty body).
 2. `times > 0` or `ttl` set in a static `default/` file (intended primarily for runtime overrides).
 3. A `## Chain` step referencing `steps.<id>` that was not declared in an earlier step.
+4. `## Request` field constraint incompatible with declared `type` (e.g., `min_items` on a `string` field).
+5. `mode: sse` or `mode: ws` without a `## Stream` section, or combined with `## Chain` (chains are not dispatched for streaming routes in v0.3).
 
 ---
 

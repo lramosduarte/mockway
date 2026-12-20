@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -24,25 +25,71 @@ import (
 	"github.com/lramosduarte/mockway/internal/store"
 	"github.com/lramosduarte/mockway/internal/telemetry"
 	"github.com/lramosduarte/mockway/internal/template"
+	"github.com/lramosduarte/mockway/internal/validator"
 )
 
 // DataPlane handles incoming mocked and proxied HTTP traffic.
 type DataPlane struct {
-	store *store.Store
-	chain *chain.Engine
-	ins   *inspector.Inspector
-	log   *logging.Logger
-	tel   *telemetry.Provider
+	store         *store.Store
+	chain         *chain.Engine
+	ins           *inspector.Inspector
+	log           *logging.Logger
+	tel           *telemetry.Provider
+	shutdownMu    sync.RWMutex
+	shutdownCtx   context.Context
+	activeStreams sync.WaitGroup
 }
 
 // NewDataPlane creates a new DataPlane HTTP handler.
 func NewDataPlane(st *store.Store, ch *chain.Engine, ins *inspector.Inspector, lg *logging.Logger, tel *telemetry.Provider) *DataPlane {
 	return &DataPlane{
-		store: st,
-		chain: ch,
-		ins:   ins,
-		log:   lg,
-		tel:   tel,
+		store:       st,
+		chain:       ch,
+		ins:         ins,
+		log:         lg,
+		tel:         tel,
+		shutdownCtx: context.Background(),
+	}
+}
+
+// SetShutdownContext attaches a process-wide shutdown context observed by active SSE/WS streams.
+func (dp *DataPlane) SetShutdownContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dp.shutdownMu.Lock()
+	dp.shutdownCtx = ctx
+	dp.shutdownMu.Unlock()
+}
+
+func (dp *DataPlane) getShutdownContext() context.Context {
+	dp.shutdownMu.RLock()
+	ctx := dp.shutdownCtx
+	dp.shutdownMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// WaitStreams waits up to timeout for all active SSE/WebSocket stream handlers to exit cleanly.
+func (dp *DataPlane) WaitStreams(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		dp.activeStreams.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -152,12 +199,12 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Check per-request bypass header (X-Mock-Bypass: true)
 	bypassHeader := strings.ToLower(strings.TrimSpace(cfg.Bypass.Header))
 	if bypassHeader == "" {
-		bypassHeader = "x-mock-bypass"
+		bypassHeader = "x-mock-bypass" // #nosec G101 -- HTTP header name, not a credential
 	}
 	if strings.EqualFold(strings.TrimSpace(flatHeaders[bypassHeader]), "true") {
 		proxyCfg := cfg.FallbackProxy
 		params := map[string]string{}
-		if res, err := dp.store.Resolve(reqData, strings.TrimSpace(r.Header.Get(cfg.ScenarioHeader))); err == nil && res.Matched {
+		if res, err := dp.store.ResolveWithCheck(reqData, strings.TrimSpace(r.Header.Get(cfg.ScenarioHeader)), func(*domain.Route) bool { return false }); err == nil && res.Matched {
 			params = res.Params
 			ev.RouteID = res.Route.ID
 			ev.RouteName = res.Route.Name
@@ -172,13 +219,26 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Layered route resolution
+	// 2. Layered route resolution (strict contract validation runs before consuming `times`)
 	scenarioHeaderName := cfg.ScenarioHeader
 	if scenarioHeaderName == "" {
 		scenarioHeaderName = "X-Mock-Scenario"
 	}
 	headerScenario := strings.TrimSpace(r.Header.Get(scenarioHeaderName))
-	res, err := dp.store.Resolve(reqData, headerScenario)
+	var preValidated *domain.RequestValidationResult
+	var preValidatedRouteID string
+	res, err := dp.store.ResolveWithCheck(reqData, headerScenario, func(rt *domain.Route) bool {
+		if rt == nil || rt.Request == nil {
+			return true
+		}
+		vr := validator.ValidateRequest(rt.Request, flatHeaders, flatQuery, bodyBytes)
+		preValidated = vr
+		preValidatedRouteID = rt.ID
+		if vr != nil && !vr.Valid && vr.Mode == "strict" {
+			return false
+		}
+		return true
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrScenarioNotFound) {
 			ev.Mode = "unmatched"
@@ -226,6 +286,32 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ev.Scenario = res.Scenario
 	extraRespHeaders["X-Mockway-Layer"] = ev.Layer
 
+	// 3.5. Request contract validation (## Request)
+	var vr *domain.RequestValidationResult
+	if preValidatedRouteID == res.Route.ID && preValidated != nil {
+		vr = preValidated
+	} else if res.Route.Request != nil {
+		vr = validator.ValidateRequest(res.Route.Request, flatHeaders, flatQuery, bodyBytes)
+	}
+	if vr != nil {
+		ev.Validation = vr
+		if vr.Valid {
+			extraRespHeaders["X-Mockway-Validation"] = "passed"
+		} else if vr.Mode == "strict" {
+			extraRespHeaders["X-Mockway-Validation"] = "failed"
+			ev.Mode = string(res.Route.Mode)
+			errStatus := res.Route.Request.EffectiveErrorStatus()
+			dp.writeJSON(ctx, w, errStatus, map[string]any{
+				"error":      "request_validation_failed",
+				"message":    "request violated ## Request contract",
+				"violations": vr.Violations,
+			}, extraRespHeaders, ev, start, span)
+			return
+		} else {
+			extraRespHeaders["X-Mockway-Validation"] = "warn"
+		}
+	}
+
 	// 4. Matched route in proxy mode
 	if res.Route.Mode == domain.ModeProxy {
 		ev.Mode = "proxy"
@@ -240,6 +326,16 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		dp.handleProxy(w, r, bodyBytes, proxyCfg, reqData, res.Params, traceID, spanID, cfg, extraRespHeaders, ev, start, span)
+		return
+	}
+
+	// 4.5. Matched route in SSE or WebSocket streaming mode
+	if res.Route.Mode == domain.ModeSSE {
+		dp.handleSSE(w, r, res.Route, reqData, res.Params, traceID, spanID, extraRespHeaders, ev, start, span)
+		return
+	}
+	if res.Route.Mode == domain.ModeWS {
+		dp.handleWS(w, r, res.Route, reqData, res.Params, traceID, spanID, extraRespHeaders, ev, start, span)
 		return
 	}
 
@@ -439,6 +535,13 @@ func (dp *DataPlane) finalize(ctx context.Context, ev *domain.TrafficEvent, span
 		attribute.String("mockway.scenario", ev.Scenario),
 		attribute.String("mockway.event_id", ev.ID),
 	)
+	if ev.Validation != nil {
+		span.SetAttributes(
+			attribute.String("mockway.validation.mode", ev.Validation.Mode),
+			attribute.Bool("mockway.validation.valid", ev.Validation.Valid),
+			attribute.Int("mockway.validation.violations_count", len(ev.Validation.Violations)),
+		)
+	}
 	if ev.Error != "" || ev.Response.Status >= 500 {
 		span.SetStatus(codes.Error, ev.Error)
 	}

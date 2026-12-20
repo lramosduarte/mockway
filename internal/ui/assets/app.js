@@ -122,6 +122,11 @@ function renderHeader() {
 
   const rtCount = (s.routes?.overridden || 0) + (s.routes?.runtime || 0);
   $('#runtime-badge').textContent = `${rtCount} runtime`;
+  const sdb = $('#statedb-badge');
+  if (sdb) {
+    sdb.classList.toggle('hidden', !s.state_db?.enabled);
+    if (s.state_db?.path) sdb.title = `SQLite state DB: ${s.state_db.path}`;
+  }
   $('#btn-logout').classList.toggle('hidden', !s.auth_enabled);
   $('#tab-routes-count').textContent = state.routes.length;
   $('#tab-scenarios-count').textContent = state.scenarios.length;
@@ -153,6 +158,9 @@ function renderRoutes() {
     const badges = [];
     badges.push(`<span class="badge badge-${esc(r.layer)}">${esc(r.layer)}${r.scenario ? ': ' + esc(r.scenario) : ''}</span>`);
     if (r.mode === 'mock') badges.push(`<span class="badge badge-default">${r.response_status || 200}${r.response_delay ? ' · ' + esc(r.response_delay) : ''}</span>`);
+    if (r.mode === 'sse') badges.push(`<span class="badge badge-stream">SSE</span>`);
+    if (r.mode === 'ws') badges.push(`<span class="badge badge-stream">WS</span>`);
+    if (r.has_request_contract) badges.push(`<span class="badge ${r.validate_mode === 'strict' ? 'badge-overridden' : 'badge-default'}">contract:${esc(r.validate_mode || 'warn')}</span>`);
     if (r.has_chain) badges.push(`<span class="badge badge-runtime">Chain (${r.chain_steps})</span>`);
     if (r.remaining_times > 0) badges.push(`<span class="badge badge-overridden">times: ${r.remaining_times}</span>`);
     if (r.ttl) badges.push(`<span class="badge badge-overridden">ttl: ${esc(r.ttl)}</span>`);
@@ -187,6 +195,7 @@ function renderRoutes() {
           ${r.layer === 'overridden' ? '<button class="btn btn-xs btn-danger" data-act="revert">Revert</button>' : ''}
           ${r.layer === 'runtime' ? '<button class="btn btn-xs btn-danger" data-act="delete">Delete</button>' : ''}
           <button class="btn btn-xs" data-act="export">Copy .md</button>
+          <button class="btn btn-xs" data-act="export-hurl">Copy .hurl</button>
         </div>
       </div>`;
   }).join('');
@@ -276,6 +285,9 @@ function renderEvents() {
         </div>`;
     }
     const status = ev.response?.status || 0;
+    const valBadge = ev.validation
+      ? `<span class="badge ${ev.validation.valid ? 'badge-stream' : (ev.validation.mode === 'strict' ? 'badge-invalid' : 'badge-overridden')}">${ev.validation.valid ? 'valid' : `${esc(ev.validation.mode)}:${(ev.validation.violations || []).length}`}</span>`
+      : '';
     const chainBadge = ev.chain_run_id
       ? `<span class="badge ${ev.chain_run?.status === 'failed' ? 'badge-overridden' : 'badge-runtime'}">chain:${esc(ev.chain_run?.status || 'run')}</span>`
       : '';
@@ -290,7 +302,8 @@ function renderEvents() {
           <span class="muted">${ev.latency_ms}ms · ${t}</span>
         </div>
         <div class="route-meta">
-          <span class="badge badge-${ev.mode === 'proxy' || ev.mode === 'bypass' ? 'proxy' : esc(ev.layer)}">${esc(ev.mode)} · ${esc(ev.layer)}</span>
+          <span class="badge badge-${ev.mode === 'proxy' || ev.mode === 'bypass' ? 'proxy' : (ev.mode === 'sse' || ev.mode === 'ws' ? 'stream' : esc(ev.layer))}">${esc(ev.mode)} · ${esc(ev.layer)}</span>
+          ${valBadge}
           ${chainBadge}
           ${ev.trace_id ? `<span class="mono muted">trace:${esc(ev.trace_id.slice(0, 12))}</span>` : ''}
         </div>
@@ -387,11 +400,15 @@ function renderEventDetail(id) {
     <pre class="detail-block">${esc(JSON.stringify(ev.request?.headers || {}, null, 2))}</pre>
     <h4>Request Body ${ev.request?.truncated ? '<span class="badge badge-overridden">truncated</span>' : ''}</h4>
     <pre class="detail-block">${esc(prettyBody(ev.request?.body))}</pre>
+    ${ev.validation ? `
+      <h4>Contract Validation <span class="badge ${ev.validation.valid ? 'badge-stream' : (ev.validation.mode === 'strict' ? 'badge-invalid' : 'badge-overridden')}">${esc(ev.validation.mode)} · ${ev.validation.valid ? 'passed' : `${(ev.validation.violations || []).length} violation(s)`}</span></h4>
+      ${(ev.validation.violations || []).length ? `<pre class="detail-block">${esc(JSON.stringify(ev.validation.violations, null, 2))}</pre>` : '<div class="muted" style="margin-bottom:8px">All ## Request rules satisfied.</div>'}
+    ` : ''}
 
     <h4>Response Headers</h4>
     <pre class="detail-block">${esc(JSON.stringify(ev.response?.headers || {}, null, 2))}</pre>
-    <h4>Response Body ${ev.response?.truncated ? '<span class="badge badge-overridden">truncated</span>' : ''}</h4>
-    <pre class="detail-block">${esc(prettyBody(ev.response?.body))}</pre>
+    <h4>${ev.mode === 'sse' || ev.mode === 'ws' ? 'Stream Transcript' : 'Response Body'} ${ev.response?.truncated ? '<span class="badge badge-overridden">truncated</span>' : ''}</h4>
+    <pre class="detail-block">${esc(ev.mode === 'sse' || ev.mode === 'ws' ? (ev.response?.body || '(empty)') : prettyBody(ev.response?.body))}</pre>
 
     ${chainHtml}
   `;
@@ -420,6 +437,14 @@ function openDrawer(route, markdown, original, startSubtab = 'form') {
   $('#f-path').value = route?.match?.path || '/';
   $('#f-when').value = route?.match?.when || '';
   $('#f-match-headers').value = route?.match?.headers ? JSON.stringify(route.match.headers, null, 2) : '';
+  $('#f-req-validate').value = route?.request?.validate || '';
+  $('#f-req-error-status').value = route?.request?.error_status || '';
+  $('#f-req-headers').value = route?.request?.headers ? JSON.stringify(route.request.headers, null, 2) : '';
+  $('#f-req-query').value = route?.request?.query ? JSON.stringify(route.request.query, null, 2) : '';
+  $('#f-req-body').value = route?.request?.body ? JSON.stringify(route.request.body, null, 2) : '';
+  $('#sec-request-contract').open = !!route?.request;
+  $('#f-stream-json').value = route?.stream ? JSON.stringify(route.stream, null, 2) : '';
+  $('#sec-stream').open = !!route?.stream || route?.mode === 'sse' || route?.mode === 'ws';
   $('#f-proxy-target').value = route?.proxy?.target || '';
   $('#f-proxy-strip').value = route?.proxy?.strip_prefix || '';
   $('#f-proxy-rewrite').value = route?.proxy?.rewrite_path || '';
@@ -518,6 +543,23 @@ function collectRouteFromForm() {
       }
     : undefined;
 
+  const reqValidate = $('#f-req-validate').value.trim();
+  const reqErrStatus = Number($('#f-req-error-status').value || 0);
+  const reqHeaders = parseObj($('#f-req-headers').value, 'Request Header Rules');
+  const reqQuery = parseObj($('#f-req-query').value, 'Request Query Rules');
+  const reqBody = parseObj($('#f-req-body').value, 'Request Body Rules');
+  const request = reqValidate || reqErrStatus || reqHeaders || reqQuery || reqBody
+    ? {
+        validate: reqValidate || undefined,
+        error_status: reqErrStatus || undefined,
+        headers: reqHeaders,
+        query: reqQuery,
+        body: reqBody,
+      }
+    : undefined;
+
+  const stream = parseObj($('#f-stream-json').value, 'Stream Spec');
+
   return {
     id: $('#f-id').value.trim(),
     name: $('#f-name').value.trim(),
@@ -533,6 +575,7 @@ function collectRouteFromForm() {
       headers: parseObj($('#f-match-headers').value, 'Match Headers'),
       when: $('#f-when').value.trim(),
     },
+    request,
     response: {
       status: Number($('#f-status').value || 200),
       delay: $('#f-delay').value.trim(),
@@ -540,6 +583,7 @@ function collectRouteFromForm() {
       body_type: $('#f-body-type').value,
       body: $('#f-resp-body').value,
     },
+    stream,
     chain: steps,
   };
 }
@@ -561,6 +605,36 @@ function renderFlowDiagram() {
       ${rt.match.when ? `<div class="flow-node-sub">when: ${esc(rt.match.when)}</div>` : ''}
       ${rt.match.headers ? `<div class="flow-node-sub">headers: ${esc(JSON.stringify(rt.match.headers))}</div>` : ''}
     </div>`;
+
+  if (rt.request) {
+    const ruleCount = Object.keys(rt.request.headers || {}).length + Object.keys(rt.request.query || {}).length + Object.keys(rt.request.body || {}).length;
+    html += `
+      <div class="flow-edge"><span>contract validation</span><span class="flow-arrow">▼</span></div>
+      <div class="flow-node flow-node-contract">
+        <div class="flow-node-title">
+          <span>CONTRACT · validate=${esc(rt.request.validate || 'warn')}</span>
+          <span class="badge badge-overridden">${ruleCount} rule(s)</span>
+        </div>
+        <div class="flow-node-sub">on strict failure: HTTP ${rt.request.error_status || 400}</div>
+      </div>`;
+  }
+
+  if (rt.mode === 'sse' || rt.mode === 'ws') {
+    const summary = rt.mode === 'sse'
+      ? `${(rt.stream?.events || []).length} SSE event(s)${rt.stream?.loop ? ' · loop' : ''}`
+      : `${(rt.stream?.on_connect || []).length} on_connect · ${(rt.stream?.on_message || []).length} on_message rule(s)`;
+    html += `
+      <div class="flow-edge"><span>${rt.mode === 'sse' ? 'text/event-stream' : 'HTTP 101 WebSocket'}</span><span class="flow-arrow">▼</span></div>
+      <div class="flow-node flow-node-stream">
+        <div class="flow-node-title">
+          <span>${rt.mode === 'sse' ? 'SSE STREAM' : 'WEBSOCKET STREAM'}</span>
+          ${rt.stream?.heartbeat ? `<span class="badge badge-stream">hb ${esc(rt.stream.heartbeat)}</span>` : ''}
+        </div>
+        <div class="flow-node-sub">${esc(summary)}</div>
+      </div>`;
+    el.innerHTML = html;
+    return;
+  }
 
   if (rt.mode === 'proxy') {
     html += `
@@ -781,6 +855,27 @@ $('#btn-reload').addEventListener('click', async () => {
   } catch (err) { toast(`Reload failed: ${err.message}`); }
 });
 
+$('#btn-export-openapi')?.addEventListener('click', async () => {
+  try {
+    const res = await fetch(`${API_BASE}/export/openapi?format=yaml&include_scenarios=true`, { credentials: 'same-origin' });
+    if (res.status === 401) {
+      showAuthModal();
+      return;
+    }
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'mockway-openapi-3.1.yaml';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast('Downloaded mockway-openapi-3.1.yaml');
+  } catch (err) { toast(err.message); }
+});
+
 $('#btn-new-route').addEventListener('click', () => openDrawer(null, '', null, 'form'));
 $('#btn-close-drawer').addEventListener('click', closeDrawer);
 
@@ -862,6 +957,10 @@ $('#routes-list').addEventListener('click', async (e) => {
       const md = await api(`/routes/${id}/export`);
       await navigator.clipboard.writeText(md);
       toast(`Copied "${id}.md" to clipboard`);
+    } else if (act === 'export-hurl') {
+      const txt = await api(`/export/hurl?route=${encodeURIComponent(id)}`);
+      await navigator.clipboard.writeText(txt);
+      toast(`Copied "${id}.hurl" to clipboard`);
     } else if (act === 'trigger') {
       const res = await api(`/routes/${id}/trigger-chain`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       toast(`Chain triggered (${res.chain_run_id})`);
@@ -927,6 +1026,46 @@ $('#btn-save-scenario').addEventListener('click', async () => {
     toast(`Saved runtime scenario "${name.trim()}"`);
     await refreshAll();
   } catch (err) { toast(err.message); }
+});
+
+$('#btn-upload-scenario').addEventListener('click', () => {
+  $('#import-scenario-error').classList.add('hidden');
+  $('#import-scenario-form').reset();
+  $('#import-scenario-backdrop').classList.remove('hidden');
+  setTimeout(() => $('#import-scenario-name')?.focus(), 20);
+});
+
+$('#btn-cancel-upload-scenario').addEventListener('click', () => {
+  $('#import-scenario-backdrop').classList.add('hidden');
+});
+
+$('#import-scenario-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = $('#import-scenario-error');
+  errEl.classList.add('hidden');
+  const filesInput = $('#import-scenario-files');
+  if (!filesInput.files || filesInput.files.length === 0) {
+    errEl.textContent = 'Select at least one .md or .zip file.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  const fd = new FormData();
+  const name = $('#import-scenario-name').value.trim();
+  if (name) fd.append('name', name);
+  if ($('#import-scenario-activate').checked) fd.append('activate', 'true');
+  for (const f of filesInput.files) {
+    fd.append('files', f, f.name);
+  }
+  try {
+    const res = await api('/scenarios/import', { method: 'POST', body: fd });
+    $('#import-scenario-backdrop').classList.add('hidden');
+    const names = (res.imported || []).map((s) => s.name).join(', ');
+    toast(`Imported scenario(s): ${names}`);
+    await refreshAll();
+  } catch (err) {
+    errEl.textContent = err.message || 'Upload failed';
+    errEl.classList.remove('hidden');
+  }
 });
 
 $('#events-feed').addEventListener('click', (e) => {

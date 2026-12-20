@@ -248,9 +248,9 @@ func ValidateRoute(r *domain.Route, cfg *domain.Config, isStaticDefault bool, re
 	}
 
 	switch r.Mode {
-	case domain.ModeMock, domain.ModeProxy, domain.ModeOff:
+	case domain.ModeMock, domain.ModeProxy, domain.ModeOff, domain.ModeSSE, domain.ModeWS:
 	default:
-		res.AddError(file, r.ID, "mode", fmt.Sprintf("invalid mode %q (must be mock, proxy, or off)", r.Mode))
+		res.AddError(file, r.ID, "mode", fmt.Sprintf("invalid mode %q (must be mock, proxy, off, sse, or ws)", r.Mode))
 	}
 
 	if !validMethods[strings.ToUpper(r.Match.Method)] {
@@ -316,6 +316,11 @@ func ValidateRoute(r *domain.Route, cfg *domain.Config, isStaticDefault bool, re
 		}
 	}
 
+	// Request contract validation (## Request)
+	if r.Request != nil {
+		validateRequestSpec(file, r.ID, r.Request, res)
+	}
+
 	// Response validation
 	if r.Mode == domain.ModeMock && !r.HasResponse && r.Response.Body == "" && r.Response.BodyFile == "" && r.Response.Status == 200 && len(r.Response.Headers) == 0 && r.SourceFile != "" {
 		res.AddWarning(file, r.ID, "response", "mode=mock route has no '## Response' section (will default to 200 OK with empty body)")
@@ -340,6 +345,19 @@ func ValidateRoute(r *domain.Route, cfg *domain.Config, isStaticDefault bool, re
 		if err := template.Validate(r.Response.Body); err != nil {
 			res.AddError(file, r.ID, "response.body", err.Error())
 		}
+	}
+
+	// Stream validation (## Stream for mode: sse / mode: ws)
+	if r.Mode == domain.ModeSSE || r.Mode == domain.ModeWS {
+		if r.Stream == nil || r.Stream.IsEmpty() {
+			res.AddWarning(file, r.ID, "stream", fmt.Sprintf("mode=%s route has no '## Stream' section", r.Mode))
+		}
+		if len(r.Chain) > 0 {
+			res.AddWarning(file, r.ID, "chain", fmt.Sprintf("## Chain is not dispatched for mode=%s routes in v0.3", r.Mode))
+		}
+	}
+	if r.Stream != nil {
+		validateStreamSpec(file, r.ID, r.Stream, res)
 	}
 
 	// Chain validation
@@ -465,6 +483,187 @@ func validateAuth(file, routeID, field string, a *domain.AuthConfig, cfg *domain
 }
 
 var stepRefRe = regexp.MustCompile(`\bsteps\.([a-zA-Z0-9_]+)\b`)
+
+var (
+	validRequestTypes = map[string]bool{
+		"": true, "string": true, "integer": true, "number": true,
+		"boolean": true, "array": true, "object": true,
+	}
+	validRequestFormats = map[string]bool{
+		"": true, "uuid": true, "email": true, "uri": true,
+		"date": true, "date-time": true,
+	}
+)
+
+func validateRequestSpec(file, routeID string, spec *domain.RequestSpec, res *ValidationResult) {
+	if spec == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(spec.Validate)) {
+	case "", "strict", "warn", "off":
+	default:
+		res.AddError(file, routeID, "request.validate", fmt.Sprintf("invalid validate mode %q (must be strict, warn, or off)", spec.Validate))
+	}
+	if spec.ErrorStatus != 0 && (spec.ErrorStatus < 400 || spec.ErrorStatus > 599) {
+		res.AddError(file, routeID, "request.error_status", fmt.Sprintf("error_status %d must be between 400 and 599", spec.ErrorStatus))
+	}
+
+	validateFieldRuleMap(file, routeID, "request.headers", spec.Headers, res)
+	validateFieldRuleMap(file, routeID, "request.query", spec.Query, res)
+	validateFieldRuleMap(file, routeID, "request.body", spec.Body, res)
+}
+
+func validateFieldRuleMap(file, routeID, prefix string, rules map[string]domain.FieldRule, res *ValidationResult) {
+	keys := make([]string, 0, len(rules))
+	for k := range rules {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		rule := rules[k]
+		field := prefix + "." + k
+		typ := strings.ToLower(strings.TrimSpace(rule.Type))
+		if !validRequestTypes[typ] {
+			res.AddError(file, routeID, field+".type", fmt.Sprintf("unsupported field type %q", rule.Type))
+		}
+		format := strings.ToLower(strings.TrimSpace(rule.Format))
+		if !validRequestFormats[format] {
+			res.AddError(file, routeID, field+".format", fmt.Sprintf("unsupported format %q", rule.Format))
+		}
+		if rule.Pattern != "" {
+			if _, err := regexp.Compile(rule.Pattern); err != nil {
+				res.AddError(file, routeID, field+".pattern", fmt.Sprintf("invalid regex %q: %v", rule.Pattern, err))
+			}
+		}
+		if rule.Min != nil && rule.Max != nil && *rule.Min > *rule.Max {
+			res.AddError(file, routeID, field, fmt.Sprintf("min (%v) cannot be greater than max (%v)", *rule.Min, *rule.Max))
+		}
+		if rule.MinLength != nil && *rule.MinLength < 0 {
+			res.AddError(file, routeID, field+".min_length", "min_length must be >= 0")
+		}
+		if rule.MaxLength != nil && *rule.MaxLength < 0 {
+			res.AddError(file, routeID, field+".max_length", "max_length must be >= 0")
+		}
+		if rule.MinLength != nil && rule.MaxLength != nil && *rule.MinLength > *rule.MaxLength {
+			res.AddError(file, routeID, field, fmt.Sprintf("min_length (%d) cannot be greater than max_length (%d)", *rule.MinLength, *rule.MaxLength))
+		}
+		if rule.MinItems != nil && *rule.MinItems < 0 {
+			res.AddError(file, routeID, field+".min_items", "min_items must be >= 0")
+		}
+		if rule.MaxItems != nil && *rule.MaxItems < 0 {
+			res.AddError(file, routeID, field+".max_items", "max_items must be >= 0")
+		}
+		if rule.MinItems != nil && rule.MaxItems != nil && *rule.MinItems > *rule.MaxItems {
+			res.AddError(file, routeID, field, fmt.Sprintf("min_items (%d) cannot be greater than max_items (%d)", *rule.MinItems, *rule.MaxItems))
+		}
+
+		// Non-blocking warnings for constraints mismatched with declared type.
+		if typ != "" {
+			if (rule.Min != nil || rule.Max != nil) && typ != "integer" && typ != "number" {
+				res.AddWarning(file, routeID, field, fmt.Sprintf("min/max constraints are ignored for type %q", typ))
+			}
+			if (rule.MinLength != nil || rule.MaxLength != nil || rule.Pattern != "" || format != "") && typ != "string" {
+				res.AddWarning(file, routeID, field, fmt.Sprintf("string constraints (min_length/max_length/pattern/format) are ignored for type %q", typ))
+			}
+			if (rule.MinItems != nil || rule.MaxItems != nil) && typ != "array" {
+				res.AddWarning(file, routeID, field, fmt.Sprintf("min_items/max_items constraints are ignored for type %q", typ))
+			}
+		}
+	}
+}
+
+func validateStreamSpec(file, routeID string, spec *domain.StreamSpec, res *ValidationResult) {
+	if spec == nil {
+		return
+	}
+	if spec.Heartbeat != "" {
+		if _, _, err := domain.ParseDurationRange(spec.Heartbeat); err != nil {
+			res.AddError(file, routeID, "stream.heartbeat", err.Error())
+		}
+	}
+	if spec.CloseAfter != "" {
+		if _, _, err := domain.ParseDurationRange(spec.CloseAfter); err != nil {
+			res.AddError(file, routeID, "stream.close_after", err.Error())
+		}
+	}
+	if spec.CloseCode != 0 && (spec.CloseCode < 1000 || spec.CloseCode > 4999) {
+		res.AddError(file, routeID, "stream.close_code", fmt.Sprintf("close_code %d must be between 1000 and 4999", spec.CloseCode))
+	}
+
+	for i, ev := range spec.Events {
+		prefix := fmt.Sprintf("stream.events[%d]", i)
+		if ev.Delay != "" {
+			if _, _, err := domain.ParseDurationRange(ev.Delay); err != nil {
+				res.AddError(file, routeID, prefix+".delay", err.Error())
+			}
+		}
+		if ev.When != "" {
+			if _, err := expr.Compile(ev.When); err != nil {
+				res.AddError(file, routeID, prefix+".when", err.Error())
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(ev.Type)) {
+		case "", "json", "text":
+		default:
+			res.AddError(file, routeID, prefix+".type", fmt.Sprintf("unsupported SSE event type %q (must be json or text)", ev.Type))
+		}
+		if err := template.Validate(ev.Event); err != nil {
+			res.AddError(file, routeID, prefix+".event", err.Error())
+		}
+		if err := template.Validate(ev.ID); err != nil {
+			res.AddError(file, routeID, prefix+".id", err.Error())
+		}
+		if s, ok := ev.Data.(string); ok {
+			if err := template.Validate(s); err != nil {
+				res.AddError(file, routeID, prefix+".data", err.Error())
+			}
+		}
+	}
+
+	for i, msg := range spec.OnConnect {
+		prefix := fmt.Sprintf("stream.on_connect[%d]", i)
+		if msg.Delay != "" {
+			if _, _, err := domain.ParseDurationRange(msg.Delay); err != nil {
+				res.AddError(file, routeID, prefix+".delay", err.Error())
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(msg.Type)) {
+		case "", "text", "json", "binary":
+		default:
+			res.AddError(file, routeID, prefix+".type", fmt.Sprintf("unsupported WebSocket message type %q (must be text, json, or binary)", msg.Type))
+		}
+		if s, ok := msg.Data.(string); ok {
+			if err := template.Validate(s); err != nil {
+				res.AddError(file, routeID, prefix+".data", err.Error())
+			}
+		}
+	}
+
+	for i, rule := range spec.OnMessage {
+		prefix := fmt.Sprintf("stream.on_message[%d]", i)
+		if rule.When != "" {
+			if _, err := expr.Compile(rule.When); err != nil {
+				res.AddError(file, routeID, prefix+".when", err.Error())
+			}
+		}
+		if rule.Delay != "" {
+			if _, _, err := domain.ParseDurationRange(rule.Delay); err != nil {
+				res.AddError(file, routeID, prefix+".delay", err.Error())
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(rule.Type)) {
+		case "", "text", "json", "binary":
+		default:
+			res.AddError(file, routeID, prefix+".type", fmt.Sprintf("unsupported WebSocket message type %q (must be text, json, or binary)", rule.Type))
+		}
+		if s, ok := rule.Data.(string); ok {
+			if err := template.Validate(s); err != nil {
+				res.AddError(file, routeID, prefix+".data", err.Error())
+			}
+		}
+	}
+}
 
 func checkStepRefs(file, routeID, field, text string, declared map[string]bool, res *ValidationResult) {
 	matches := stepRefRe.FindAllStringSubmatch(text, -1)

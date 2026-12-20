@@ -76,7 +76,7 @@ func New(maxEvents, maxBodyBytes int, jsonlPath string) (*Inspector, error) {
 		if err := os.MkdirAll(filepath.Dir(jsonlPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create jsonl directory: %w", err)
 		}
-		f, err := os.OpenFile(jsonlPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(jsonlPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("open jsonl log file %q: %w", jsonlPath, err)
 		}

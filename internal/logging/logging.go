@@ -125,6 +125,13 @@ func (l *Logger) LogTraffic(ctx context.Context, ev *domain.TrafficEvent) {
 	if ev.ChainRunID != "" {
 		attrs = append(attrs, "chain_run_id", ev.ChainRunID)
 	}
+	if ev.Validation != nil {
+		attrs = append(attrs,
+			"validation_mode", ev.Validation.Mode,
+			"validation_valid", ev.Validation.Valid,
+			"validation_errors", len(ev.Validation.Violations),
+		)
+	}
 	if l.includeBodies {
 		attrs = append(attrs,
 			"req_headers", l.RedactHeaders(ev.Request.Headers),
@@ -135,6 +142,10 @@ func (l *Logger) LogTraffic(ctx context.Context, ev *domain.TrafficEvent) {
 	if ev.Error != "" {
 		attrs = append(attrs, "error", ev.Error)
 		l.Slog().ErrorContext(ctx, "http request", attrs...)
+		return
+	}
+	if ev.Validation != nil && !ev.Validation.Valid {
+		l.Slog().WarnContext(ctx, "http request", attrs...)
 		return
 	}
 	l.Slog().InfoContext(ctx, "http request", attrs...)

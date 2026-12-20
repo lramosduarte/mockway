@@ -16,6 +16,8 @@ const (
 	ModeMock  RouteMode = "mock"
 	ModeProxy RouteMode = "proxy"
 	ModeOff   RouteMode = "off"
+	ModeSSE   RouteMode = "sse"
+	ModeWS    RouteMode = "ws"
 )
 
 // Layer identifies which precedence layer supplied a route.
@@ -44,8 +46,12 @@ type Route struct {
 	ExpiresAt      *time.Time   `json:"expires_at,omitempty" yaml:"-"`
 	Proxy          *ProxyConfig `json:"proxy,omitempty" yaml:"proxy,omitempty"`
 	Match          MatchConfig  `json:"match" yaml:"match"`
+	Request        *RequestSpec `json:"request,omitempty" yaml:"-"`
+	HasRequest     bool         `json:"-" yaml:"-"`
 	Response       ResponseSpec `json:"response" yaml:"-"`
 	HasResponse    bool         `json:"-" yaml:"-"`
+	Stream         *StreamSpec  `json:"stream,omitempty" yaml:"-"`
+	HasStream      bool         `json:"-" yaml:"-"`
 	Chain          []ChainStep  `json:"chain,omitempty" yaml:"-"`
 	SourceFile     string       `json:"source_file,omitempty" yaml:"-"`
 	Layer          Layer        `json:"layer,omitempty" yaml:"-"`
@@ -75,6 +81,80 @@ type ProxyConfig struct {
 	DropHeaders  []string          `json:"drop_headers,omitempty" yaml:"drop_headers,omitempty"`
 }
 
+// RequestSpec defines optional contract validation rules from a ## Request section.
+type RequestSpec struct {
+	Validate    string               `json:"validate,omitempty" yaml:"validate,omitempty"`         // strict | warn | off (default: warn)
+	ErrorStatus int                  `json:"error_status,omitempty" yaml:"error_status,omitempty"` // default: 400
+	Headers     map[string]FieldRule `json:"headers,omitempty" yaml:"headers,omitempty"`
+	Query       map[string]FieldRule `json:"query,omitempty" yaml:"query,omitempty"`
+	Body        map[string]FieldRule `json:"body,omitempty" yaml:"body,omitempty"`
+}
+
+// EffectiveValidate returns the normalized validation mode ("warn" when omitted).
+func (r *RequestSpec) EffectiveValidate() string {
+	if r == nil {
+		return "off"
+	}
+	v := strings.ToLower(strings.TrimSpace(r.Validate))
+	if v == "" {
+		return "warn"
+	}
+	return v
+}
+
+// EffectiveErrorStatus returns the HTTP status code used for strict validation failures (default 400).
+func (r *RequestSpec) EffectiveErrorStatus() int {
+	if r == nil || r.ErrorStatus == 0 {
+		return 400
+	}
+	return r.ErrorStatus
+}
+
+// IsEmpty reports whether the RequestSpec has no configured rules or settings.
+func (r *RequestSpec) IsEmpty() bool {
+	if r == nil {
+		return true
+	}
+	return strings.TrimSpace(r.Validate) == "" &&
+		r.ErrorStatus == 0 &&
+		len(r.Headers) == 0 &&
+		len(r.Query) == 0 &&
+		len(r.Body) == 0
+}
+
+// FieldRule defines validation constraints for a single header, query, or JSON body field.
+type FieldRule struct {
+	Type        string   `json:"type,omitempty" yaml:"type,omitempty"`
+	Required    bool     `json:"required,omitempty" yaml:"required,omitempty"`
+	Nullable    bool     `json:"nullable,omitempty" yaml:"nullable,omitempty"`
+	Enum        []any    `json:"enum,omitempty" yaml:"enum,omitempty"`
+	Default     any      `json:"default,omitempty" yaml:"default,omitempty"`
+	Min         *float64 `json:"min,omitempty" yaml:"min,omitempty"`
+	Max         *float64 `json:"max,omitempty" yaml:"max,omitempty"`
+	MinLength   *int     `json:"min_length,omitempty" yaml:"min_length,omitempty"`
+	MaxLength   *int     `json:"max_length,omitempty" yaml:"max_length,omitempty"`
+	Pattern     string   `json:"pattern,omitempty" yaml:"pattern,omitempty"`
+	Format      string   `json:"format,omitempty" yaml:"format,omitempty"`
+	MinItems    *int     `json:"min_items,omitempty" yaml:"min_items,omitempty"`
+	MaxItems    *int     `json:"max_items,omitempty" yaml:"max_items,omitempty"`
+	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
+}
+
+// ValidationViolation describes a single failed ## Request contract rule.
+type ValidationViolation struct {
+	In      string `json:"in"` // "headers" | "query" | "body"
+	Field   string `json:"field"`
+	Rule    string `json:"rule"` // required|nullable|type|enum|min|max|min_length|max_length|pattern|format|min_items|max_items|json
+	Message string `json:"message"`
+}
+
+// RequestValidationResult summarizes runtime contract validation for a Data Plane request.
+type RequestValidationResult struct {
+	Mode       string                `json:"mode"`
+	Valid      bool                  `json:"valid"`
+	Violations []ValidationViolation `json:"violations,omitempty"`
+}
+
 // ResponseSpec defines the HTTP response returned by a mock route.
 type ResponseSpec struct {
 	Status   int               `json:"status" yaml:"status,omitempty"`
@@ -83,6 +163,62 @@ type ResponseSpec struct {
 	BodyFile string            `json:"body_file,omitempty" yaml:"body_file,omitempty"`
 	BodyType string            `json:"body_type,omitempty" yaml:"-"`
 	Body     string            `json:"body,omitempty" yaml:"-"`
+}
+
+// StreamSpec configures mocked Server-Sent Events (mode: sse) or WebSocket (mode: ws) routes.
+type StreamSpec struct {
+	Heartbeat    string          `json:"heartbeat,omitempty" yaml:"heartbeat,omitempty"`
+	Loop         bool            `json:"loop,omitempty" yaml:"loop,omitempty"`
+	CloseAfter   string          `json:"close_after,omitempty" yaml:"close_after,omitempty"`
+	Subprotocols []string        `json:"subprotocols,omitempty" yaml:"subprotocols,omitempty"`
+	CloseCode    int             `json:"close_code,omitempty" yaml:"close_code,omitempty"`
+	CloseReason  string          `json:"close_reason,omitempty" yaml:"close_reason,omitempty"`
+	Events       []StreamEvent   `json:"events,omitempty" yaml:"events,omitempty"`         // SSE
+	OnConnect    []WSMessageSpec `json:"on_connect,omitempty" yaml:"on_connect,omitempty"` // WS
+	OnMessage    []WSMessageRule `json:"on_message,omitempty" yaml:"on_message,omitempty"` // WS
+}
+
+// IsEmpty reports whether StreamSpec has no configured fields.
+func (s *StreamSpec) IsEmpty() bool {
+	if s == nil {
+		return true
+	}
+	return strings.TrimSpace(s.Heartbeat) == "" &&
+		!s.Loop &&
+		strings.TrimSpace(s.CloseAfter) == "" &&
+		len(s.Subprotocols) == 0 &&
+		s.CloseCode == 0 &&
+		strings.TrimSpace(s.CloseReason) == "" &&
+		len(s.Events) == 0 &&
+		len(s.OnConnect) == 0 &&
+		len(s.OnMessage) == 0
+}
+
+// StreamEvent defines a single Server-Sent Event frame emitted by a mode: sse route.
+type StreamEvent struct {
+	Event string `json:"event,omitempty" yaml:"event,omitempty"`
+	ID    string `json:"id,omitempty" yaml:"id,omitempty"`
+	Retry int    `json:"retry,omitempty" yaml:"retry,omitempty"`
+	Delay string `json:"delay,omitempty" yaml:"delay,omitempty"`
+	When  string `json:"when,omitempty" yaml:"when,omitempty"`
+	Type  string `json:"type,omitempty" yaml:"type,omitempty"` // "json" | "text"
+	Data  any    `json:"data,omitempty" yaml:"data,omitempty"`
+}
+
+// WSMessageSpec defines an outbound WebSocket frame sent on connection open.
+type WSMessageSpec struct {
+	Delay string `json:"delay,omitempty" yaml:"delay,omitempty"`
+	Type  string `json:"type,omitempty" yaml:"type,omitempty"` // "text" | "json" | "binary"
+	Data  any    `json:"data,omitempty" yaml:"data,omitempty"`
+}
+
+// WSMessageRule defines a conditional outbound response to an incoming WebSocket frame.
+type WSMessageRule struct {
+	When  string `json:"when,omitempty" yaml:"when,omitempty"`
+	Delay string `json:"delay,omitempty" yaml:"delay,omitempty"`
+	Echo  bool   `json:"echo,omitempty" yaml:"echo,omitempty"`
+	Type  string `json:"type,omitempty" yaml:"type,omitempty"` // "text" | "json" | "binary"
+	Data  any    `json:"data,omitempty" yaml:"data,omitempty"`
 }
 
 // AuthConfig configures authentication on a Chain step or reusable preset.
@@ -248,25 +384,26 @@ type HTTPMessage struct {
 
 // TrafficEvent records a Data Plane HTTP request and response.
 type TrafficEvent struct {
-	ID           string      `json:"id"`
-	Type         string      `json:"type"` // "traffic"
-	Timestamp    time.Time   `json:"timestamp"`
-	RequestID    string      `json:"request_id"`
-	TraceID      string      `json:"trace_id,omitempty"`
-	SpanID       string      `json:"span_id,omitempty"`
-	ParentSpanID string      `json:"parent_span_id,omitempty"`
-	Mode         string      `json:"mode"`
-	Layer        string      `json:"layer"`
-	Scenario     string      `json:"scenario,omitempty"`
-	RouteID      string      `json:"route_id,omitempty"`
-	RouteName    string      `json:"route_name,omitempty"`
-	UpstreamURL  string      `json:"upstream_url,omitempty"`
-	LatencyMs    int64       `json:"latency_ms"`
-	Request      HTTPMessage `json:"request"`
-	Response     HTTPMessage `json:"response"`
-	ChainRunID   string      `json:"chain_run_id,omitempty"`
-	ChainRun     *ChainRun   `json:"chain_run,omitempty"`
-	Error        string      `json:"error,omitempty"`
+	ID           string                   `json:"id"`
+	Type         string                   `json:"type"` // "traffic"
+	Timestamp    time.Time                `json:"timestamp"`
+	RequestID    string                   `json:"request_id"`
+	TraceID      string                   `json:"trace_id,omitempty"`
+	SpanID       string                   `json:"span_id,omitempty"`
+	ParentSpanID string                   `json:"parent_span_id,omitempty"`
+	Mode         string                   `json:"mode"`
+	Layer        string                   `json:"layer"`
+	Scenario     string                   `json:"scenario,omitempty"`
+	RouteID      string                   `json:"route_id,omitempty"`
+	RouteName    string                   `json:"route_name,omitempty"`
+	UpstreamURL  string                   `json:"upstream_url,omitempty"`
+	LatencyMs    int64                    `json:"latency_ms"`
+	Request      HTTPMessage              `json:"request"`
+	Response     HTTPMessage              `json:"response"`
+	Validation   *RequestValidationResult `json:"validation,omitempty"`
+	ChainRunID   string                   `json:"chain_run_id,omitempty"`
+	ChainRun     *ChainRun                `json:"chain_run,omitempty"`
+	Error        string                   `json:"error,omitempty"`
 }
 
 // StepRun records the execution result of a single Chain step.
@@ -286,20 +423,20 @@ type StepRun struct {
 
 // ChainRun records an entire asynchronous webhook chain execution.
 type ChainRun struct {
-	ID           string         `json:"id"`
-	Type         string         `json:"type"` // "chain.run"
-	EventID      string         `json:"event_id,omitempty"`
-	TraceID      string         `json:"trace_id,omitempty"`
-	SpanID       string         `json:"span_id,omitempty"`
-	RouteID      string         `json:"route_id"`
-	Status       string         `json:"status"` // running|succeeded|failed|cancelled
+	ID               string         `json:"id"`
+	Type             string         `json:"type"` // "chain.run"
+	EventID          string         `json:"event_id,omitempty"`
+	TraceID          string         `json:"trace_id,omitempty"`
+	SpanID           string         `json:"span_id,omitempty"`
+	RouteID          string         `json:"route_id"`
+	Status           string         `json:"status"` // running|succeeded|failed|cancelled
 	StartedAt        time.Time      `json:"started_at"`
 	FinishedAt       *time.Time     `json:"finished_at,omitempty"`
 	ReplayedFrom     string         `json:"replayed_from,omitempty"`
 	ReplayedFromStep string         `json:"replayed_from_step,omitempty"`
 	Steps            []StepRun      `json:"steps"`
-	TriggerReq   map[string]any `json:"-"`
-	TriggerRes   map[string]any `json:"-"`
+	TriggerReq       map[string]any `json:"-"`
+	TriggerRes       map[string]any `json:"-"`
 }
 
 // AuditEvent records an administrative mutation, reload, or automatic expiration.
@@ -402,7 +539,13 @@ func CloneRoute(r *Route) *Route {
 			cp.Match.BodyJSON[k] = v
 		}
 	}
+	if r.Request != nil {
+		cp.Request = cloneRequestSpec(r.Request)
+	}
 	cp.Response.Headers = cloneStringMap(r.Response.Headers)
+	if r.Stream != nil {
+		cp.Stream = cloneStreamSpec(r.Stream)
+	}
 	if r.Chain != nil {
 		cp.Chain = make([]ChainStep, len(r.Chain))
 		for i, st := range r.Chain {
@@ -435,4 +578,77 @@ func cloneStringMap(m map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func cloneRequestSpec(req *RequestSpec) *RequestSpec {
+	if req == nil {
+		return nil
+	}
+	cp := &RequestSpec{
+		Validate:    req.Validate,
+		ErrorStatus: req.ErrorStatus,
+		Headers:     cloneFieldRuleMap(req.Headers),
+		Query:       cloneFieldRuleMap(req.Query),
+		Body:        cloneFieldRuleMap(req.Body),
+	}
+	return cp
+}
+
+func cloneFieldRuleMap(m map[string]FieldRule) map[string]FieldRule {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]FieldRule, len(m))
+	for k, v := range m {
+		rc := v
+		if v.Enum != nil {
+			rc.Enum = append([]any(nil), v.Enum...)
+		}
+		if v.Min != nil {
+			f := *v.Min
+			rc.Min = &f
+		}
+		if v.Max != nil {
+			f := *v.Max
+			rc.Max = &f
+		}
+		if v.MinLength != nil {
+			n := *v.MinLength
+			rc.MinLength = &n
+		}
+		if v.MaxLength != nil {
+			n := *v.MaxLength
+			rc.MaxLength = &n
+		}
+		if v.MinItems != nil {
+			n := *v.MinItems
+			rc.MinItems = &n
+		}
+		if v.MaxItems != nil {
+			n := *v.MaxItems
+			rc.MaxItems = &n
+		}
+		out[k] = rc
+	}
+	return out
+}
+
+func cloneStreamSpec(s *StreamSpec) *StreamSpec {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Subprotocols != nil {
+		cp.Subprotocols = append([]string(nil), s.Subprotocols...)
+	}
+	if s.Events != nil {
+		cp.Events = append([]StreamEvent(nil), s.Events...)
+	}
+	if s.OnConnect != nil {
+		cp.OnConnect = append([]WSMessageSpec(nil), s.OnConnect...)
+	}
+	if s.OnMessage != nil {
+		cp.OnMessage = append([]WSMessageRule(nil), s.OnMessage...)
+	}
+	return &cp
 }

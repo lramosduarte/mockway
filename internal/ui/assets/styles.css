@@ -115,6 +115,13 @@ textarea { width: 100%; resize: vertical; }
 .badge-proxy { background: rgba(56,189,248,.15); color: #38bdf8; border-color: rgba(56,189,248,.35); }
 .badge-audit { background: rgba(167,139,250,.2); color: var(--purple); }
 .badge-reused { background: rgba(139,149,171,.18); color: #b8c2d8; border-color: rgba(139,149,171,.4); }
+.badge-stream { background: rgba(46,204,113,.15); color: #5ce69a; border-color: rgba(46,204,113,.35); }
+.badge-invalid { background: rgba(239,83,80,.18); color: #ff8a80; border-color: rgba(239,83,80,.4); }
+.collapsible { margin: 12px 0; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; background: var(--surface-2); }
+.collapsible summary { cursor: pointer; list-style: none; display: flex; align-items: center; }
+.collapsible summary h3 { margin: 0; }
+.flow-node-contract { border-left: 3px solid var(--amber); }
+.flow-node-stream { border-left: 3px solid var(--green); }
 
 .method {
   display: inline-block;

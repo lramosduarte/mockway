@@ -40,7 +40,7 @@ Three primary tabs (**`Routes`**, **`Scenarios`**, **`Inspector & Logs`**) benea
 
 ### Search & Filters
 - Instant search across `id`, `name`, `match.path`, and `tags`.
-- Quick filter chips by origin (`All`, `default`, `scenario`, `overridden`, `runtime`) and mode (`mock`, `proxy`, `off`).
+- Quick filter chips by origin (`All`, `default`, `scenario`, `overridden`, `runtime`) and mode (`mock`, `proxy`, `sse`, `ws`, `off`).
 
 ### Route List
 Each row displays:
@@ -52,7 +52,8 @@ Each row displays:
    - `overridden` (amber — indicates an underlying default exists)
    - `runtime` (purple — runtime-only route)
 4. **Behavior Badges**:
-   - Response status (e.g., `202`) + delay (`120ms`).
+   - Response status (e.g., `202`) + delay (`120ms`), or `SSE` / `WS` stream badges.
+   - Contract validation badge (`strict` / `warn`) when `## Request` is defined.
    - `Chain (2 steps)` when webhooks are configured.
    - `times: 2` or `TTL: 14m` when ephemeral.
 5. **Inline `Mock | Proxy | Off` Switch** (single click calls `PATCH /_admin/routes/:id/mode`).
@@ -62,6 +63,7 @@ Each row displays:
    - **Trigger Chain** (if `has_chain`, opens quick modal to test the chain manually)
    - **Revert** (if `overridden`) / **Delete** (if `runtime`)
    - **Copy `.md`** (`GET /_admin/routes/:id/export` → clipboard or download)
+   - **Copy `.hurl`** (`GET /_admin/export/hurl?route=:id` → clipboard)
 
 ---
 
@@ -70,10 +72,12 @@ Each row displays:
 Clicking **"+ New Route"** or **"Edit / Override"** opens a wide drawer with **3 synchronized sub-tabs**:
 
 ### Sub-tab A: Form Editor
-- **General**: `id`, `name`, `mode`, `priority`, `tags`, `times`, `ttl`.
+- **General**: `id`, `name`, `mode` (`mock`/`proxy`/`sse`/`ws`/`off`), `priority`, `tags`, `times`, `ttl`.
 - **Match**: `method`, `path`, key/value rows for `headers`, `query`, `body_json`, and `when` expression input with quick operator hints.
+- **Request Contract** (collapsible): `validate` (`warn`/`strict`/`off`), `error_status`, and JSON field rule editors for `headers`, `query`, and `body`.
 - **Proxy** (collapsible): `target`, `strip_prefix` / `rewrite_path`, `preserve_host`, `set_headers`.
 - **Response**: `status`, `delay`, `headers`, `body_type` selector (`json`/`xml`/`text`/`html`/`raw`), and payload editor with **"Format JSON"** button and template-tolerant JSON lint indicator.
+- **Stream** (shown for `sse`/`ws` or collapsible): JSON/YAML configuration for `heartbeat`, `close_after`, `loop`, `events`, `on_connect`, and `on_message`.
 - **Chain Builder**: reorderable step cards (`+ Add Step`) with `id`, `name`, `delay`, `when`, `method`, `url`, `auth` (dropdown `none`/`bearer`/`basic`/`api-key`/`hmac-sha256`/`preset` showing relevant inputs), `propagate_trace`, `continue_on_error`, `retries`, and body editor.
 - For `overridden` routes, includes **"View original (default)"** toggle for quick diffing.
 
@@ -122,6 +126,8 @@ Rendered directly in the browser using lightweight **inline SVG/HTML** (no heavy
 **Visual branching heuristic:**
 - Consecutive steps whose `when` expressions reference the same upstream step (e.g., `steps.auth.*`) render side-by-side as conditional branches from that node; otherwise steps flow sequentially with `delay` and `when` labels on the connecting edges.
 - In `proxy` mode, renders `REQUEST → PROXY (rewrite/headers + OTEL) → UPSTREAM TARGET`.
+- When `## Request` is defined, displays a `CONTRACT VALIDATION (strict/warn)` node between `REQUEST` and `RESPONSE`/`PROXY`/`STREAM`.
+- In `sse` / `ws` mode, renders `REQUEST → SSE/WS STREAM` with event count / hook summary.
 
 ---
 
@@ -134,7 +140,7 @@ Rendered directly in the browser using lightweight **inline SVG/HTML** (no heavy
   - **"Activate Globally"** (or **"Deactivate"**) button.
   - Copyable header snippet: `X-Mock-Scenario: <name>` for per-request isolation.
   - **"Download `.zip`"** (`GET /_admin/scenarios/:name/export?format=zip`), **"Copy `.md`"** (`GET /_admin/scenarios/:name/export`), and (for runtime scenarios) **"Delete"**.
-- Top-right CTA: **"Save current overrides as Scenario"** (`POST /_admin/scenarios` with `from_runtime: true`).
+- Top-right CTAs: **"Upload .md / .zip"** (`POST /_admin/scenarios/import`, supporting single/multiple `.md` files or multi-scenario `.zip` bundles with optional immediate activation) and **"Save current overrides as Scenario"** (`POST /_admin/scenarios` with `from_runtime: true`).
 
 ---
 
@@ -144,15 +150,15 @@ Split Master–Detail workspace fed live by SSE (`/_admin/events/stream`):
 
 ### Left Pane — Live Feed
 - **Controls**: Pause/Resume auto-scroll, Clear buffer (`DELETE /_admin/events`), type filter (**`All` | `Traffic` | `Audit`**), text filter (path/route/action/`trace_id`), and status filter (`2xx`, `4xx`, `5xx`, `proxy`).
-- **Traffic Row (`traffic`)**: timestamp (`HH:MM:SS.mmm`), method, path, color-coded status, latency (`ms`), origin badge (`default`, `scenario: X`, `runtime`, `proxy`, `bypass`, `404`), and live Chain indicator dot (pulsing while `running`, green `succeeded`, red `failed`).
+- **Traffic Row (`traffic`)**: timestamp (`HH:MM:SS.mmm`), method, path, color-coded status, latency (`ms`), origin badge (`default`, `scenario: X`, `runtime`, `proxy`, `bypass`, `sse`, `ws`, `404`), validation status badge (when contract validation ran), and live Chain indicator dot (pulsing while `running`, green `succeeded`, red `failed`).
 - **Audit Row (`audit`)**: timestamp, `AUDIT` badge, action (`route.mode_changed`, `scenario.activated`, `route.expired`, etc.), summary, and `actor`.
 
 ### Right Pane — Event Detail
 For `traffic` events:
 - **Header**: `event_id`, `request_id`, **`trace_id` / `span_id` (clickable to filter all events sharing that trace, with Copy button)**, matched layer/route, latency, upstream URL (if proxy), and **"Save as Mock"** button (`POST /_admin/events/:id/promote` — opens the editor pre-populated with the promoted route).
 - **Sub-tabs**:
-  1. **Request**: method, full URL, headers, and pretty-printed JSON body with Copy button.
-  2. **Response**: status, headers, pretty-printed body, and visual badge if `truncated: true`.
+  1. **Request**: method, full URL, headers, pretty-printed JSON body with Copy button, and **Contract Validation** violation table when `validation` is present.
+  2. **Response**: status, headers, pretty-printed body (or formatted SSE/WebSocket frame transcript for streaming events), and visual badge if `truncated: true`.
   3. **Chain Timeline** (when `chain_run_id` is present): live step-by-step view showing status (`reused`, `waiting_delay`, `running`, `succeeded`, `failed`, `skipped`), `span_id`, delay, attempts, latency, expandable request/response payloads, **"Replay Chain"** button (`POST /_admin/chains/:runId/replay`), and per-step **"Replay from here"** button (`{"from_step": "<step_id>"}`).
 
 For `audit` events:

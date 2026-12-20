@@ -20,10 +20,13 @@ import (
 	"github.com/lramosduarte/mockway/internal/admin"
 	"github.com/lramosduarte/mockway/internal/chain"
 	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/hurl"
 	"github.com/lramosduarte/mockway/internal/inspector"
 	"github.com/lramosduarte/mockway/internal/logging"
+	"github.com/lramosduarte/mockway/internal/openapi"
 	"github.com/lramosduarte/mockway/internal/parser"
 	"github.com/lramosduarte/mockway/internal/server"
+	"github.com/lramosduarte/mockway/internal/state"
 	"github.com/lramosduarte/mockway/internal/store"
 	"github.com/lramosduarte/mockway/internal/telemetry"
 	"github.com/lramosduarte/mockway/internal/ui"
@@ -47,6 +50,10 @@ func main() {
 		err = runValidate(args)
 	case "list":
 		err = runList(args)
+	case "import":
+		err = runImport(args)
+	case "export":
+		err = runExport(args)
 	case "version", "--version", "-v":
 		fmt.Println("mockway", admin.Version)
 		return
@@ -69,10 +76,15 @@ func printUsage() {
 	fmt.Println(`mockway — runtime HTTP mock server with Markdown scenarios, webhook chains, reverse proxy & OTEL
 
 Usage:
-  mockway serve [flags]       Start the mock/proxy server and embedded Web UI
-  mockway validate [flags]    Validate all .md files and _config.yaml in a mocks directory
-  mockway list [flags]        List discovered default routes and scenarios
-  mockway version             Print version`)
+  mockway serve [flags]            Start the mock/proxy server and embedded Web UI
+  mockway validate [flags]         Validate all .md files and _config.yaml in a mocks directory
+  mockway list [flags]             List discovered default routes and scenarios
+  mockway import openapi [flags]   Import an OpenAPI 3.x file/URL into Markdown mocks
+  mockway import redoc [flags]     Import a Redoc HTML page/URL into Markdown mocks
+  mockway import hurl [flags]      Import a Hurl (.hurl) file into Markdown mock(s) + ## Chain
+  mockway export openapi [flags]   Export Markdown mocks into an OpenAPI 3.1 spec
+  mockway export hurl [flags]      Export Markdown mocks (or a single route) into one .hurl file
+  mockway version                  Print version`)
 }
 
 func runValidate(args []string) error {
@@ -151,9 +163,259 @@ func runList(args []string) error {
 	return tw.Flush()
 }
 
+func runImport(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: mockway import <openapi|redoc|hurl> --input <path-or-url> --out <mocks-dir>")
+	}
+	kind := strings.ToLower(strings.TrimSpace(args[0]))
+	if kind == "hurl" {
+		return runImportHurl(args[1:])
+	}
+	if kind != "openapi" && kind != "redoc" {
+		return fmt.Errorf("unknown import source %q (expected 'openapi', 'redoc', or 'hurl')", kind)
+	}
+
+	fs := flag.NewFlagSet("import "+kind, flag.ExitOnError)
+	input := fs.String("input", "", "Path or http/https URL to OpenAPI spec or Redoc HTML")
+	outDir := fs.String("out", "./mocks", "Target mocks directory")
+	validateMode := fs.String("validate", "warn", "Default ## Request validate mode: warn | strict | off")
+	errorStatus := fs.Int("error-status", 0, "Optional HTTP error status for strict validation (default 400)")
+	withErrors := fs.Bool("with-error-scenarios", false, "Generate 4xx/5xx error scenarios under scenarios/error-<status>/")
+	basePath := fs.String("base-path", "", "Override base path prefix (defaults to servers[0].url path)")
+	flattenDepth := fs.Int("flatten-depth", 4, "Maximum nesting depth when flattening JSON body rules")
+	includeTags := fs.String("include-tags", "", "Comma-separated OpenAPI tags to include")
+	excludeTags := fs.String("exclude-tags", "", "Comma-separated OpenAPI tags to exclude")
+	overwrite := fs.Bool("overwrite", false, "Overwrite existing .md files")
+	dryRun := fs.Bool("dry-run", false, "Preview generated files without writing to disk")
+	_ = fs.Parse(args[1:])
+
+	if strings.TrimSpace(*input) == "" {
+		return fmt.Errorf("--input is required")
+	}
+
+	ctx := context.Background()
+	raw, sourceLoc, err := openapi.LoadSpecSource(ctx, *input)
+	if err != nil {
+		return err
+	}
+	if kind == "redoc" {
+		raw, err = openapi.ExtractRedocSpec(ctx, raw, sourceLoc)
+		if err != nil {
+			return fmt.Errorf("extract spec from Redoc HTML: %w", err)
+		}
+	}
+
+	opts := openapi.ImportOptions{
+		Input:              *input,
+		OutDir:             *outDir,
+		ValidateMode:       *validateMode,
+		ErrorStatus:        *errorStatus,
+		WithErrorScenarios: *withErrors,
+		BasePath:           *basePath,
+		FlattenDepth:       *flattenDepth,
+		IncludeTags:        splitCSV(*includeTags),
+		ExcludeTags:        splitCSV(*excludeTags),
+		Overwrite:          *overwrite,
+		DryRun:             *dryRun,
+	}
+
+	report, defaults, scenarios, err := openapi.ImportOpenAPI(ctx, raw, opts)
+	if err != nil {
+		return err
+	}
+	if err := openapi.WriteImportedRoutes(report, defaults, scenarios, opts); err != nil {
+		return err
+	}
+
+	for _, w := range report.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	prefix := "Imported"
+	if *dryRun {
+		prefix = "[dry-run] Would import"
+	}
+	fmt.Printf("%s %d default route(s) and %d scenario route(s) into %s (skipped: %d)\n",
+		prefix, len(report.DefaultFiles), len(report.ScenarioFiles), *outDir, len(report.Skipped))
+	return nil
+}
+
+func runExport(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: mockway export <openapi|hurl> --mocks <mocks-dir> [--out <file>]")
+	}
+	kind := strings.ToLower(strings.TrimSpace(args[0]))
+	if kind == "hurl" {
+		return runExportHurl(args[1:])
+	}
+	if kind != "openapi" {
+		return fmt.Errorf("unknown export target %q (expected 'openapi' or 'hurl')", kind)
+	}
+
+	fs := flag.NewFlagSet("export openapi", flag.ExitOnError)
+	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", "./mocks"), "Path to mocks directory")
+	outFile := fs.String("out", "", "Output file path (empty = stdout)")
+	format := fs.String("format", "yaml", "Output format: yaml | json")
+	title := fs.String("title", "Mockway API", "OpenAPI info.title")
+	version := fs.String("version", "1.0.0", "OpenAPI info.version")
+	serverURL := fs.String("server-url", "", "Optional OpenAPI servers[0].url")
+	includeScenarios := fs.Bool("include-scenarios", false, "Include scenarios/ responses in the exported spec")
+	scenario := fs.String("scenario", "", "Export only a specific scenario")
+	_ = fs.Parse(args[1:])
+
+	if !watcher.Exists(*mocksDir) {
+		return fmt.Errorf("mocks directory %q does not exist", *mocksDir)
+	}
+	loaded, err := parser.LoadDirectory(*mocksDir)
+	if err != nil {
+		return err
+	}
+
+	data, warnings, err := openapi.ExportOpenAPI(loaded, openapi.ExportOptions{
+		Title:            *title,
+		Version:          *version,
+		ServerURL:        *serverURL,
+		Format:           *format,
+		IncludeScenarios: *includeScenarios,
+		Scenario:         *scenario,
+	})
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+
+	if strings.TrimSpace(*outFile) == "" {
+		_, err = os.Stdout.Write(data)
+		return err
+	}
+	if err := os.WriteFile(*outFile, data, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("Exported OpenAPI 3.1 (%s) to %s\n", *format, *outFile)
+	return nil
+}
+
+func runImportHurl(args []string) error {
+	fs := flag.NewFlagSet("import hurl", flag.ExitOnError)
+	input := fs.String("input", "", "Path or http/https URL to a .hurl file")
+	outDir := fs.String("out", "./mocks", "Target mocks directory")
+	mode := fs.String("mode", "chain", "Import mode: chain (entry 1 = route, entries 2..N = ## Chain) | routes (1 route per entry)")
+	routeID := fs.String("route-id", "", "Optional route ID override (for chain mode or first route)")
+	validateMode := fs.String("validate", "warn", "Default ## Request validate mode: warn | strict | off")
+	errorStatus := fs.Int("error-status", 0, "Optional HTTP error status for strict validation (default 400)")
+	overwrite := fs.Bool("overwrite", false, "Overwrite existing .md files")
+	dryRun := fs.Bool("dry-run", false, "Preview generated files without writing to disk")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*input) == "" {
+		return fmt.Errorf("--input is required")
+	}
+
+	raw, _, err := openapi.LoadSpecSource(context.Background(), *input)
+	if err != nil {
+		return err
+	}
+
+	opts := hurl.ImportOptions{
+		OutDir:       *outDir,
+		RouteID:      *routeID,
+		Mode:         *mode,
+		ValidateMode: *validateMode,
+		ErrorStatus:  *errorStatus,
+		Overwrite:    *overwrite,
+		DryRun:       *dryRun,
+	}
+
+	report, routes, err := hurl.ImportHurl(raw, opts)
+	if err != nil {
+		return err
+	}
+	if err := hurl.WriteImportedRoutes(report, routes, opts); err != nil {
+		return err
+	}
+
+	for _, w := range report.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	prefix := "Imported"
+	if *dryRun {
+		prefix = "[dry-run] Would import"
+	}
+	fmt.Printf("%s %d route(s) from Hurl (%s mode) into %s (skipped: %d)\n",
+		prefix, len(report.DefaultFiles), *mode, *outDir, len(report.Skipped))
+	return nil
+}
+
+func runExportHurl(args []string) error {
+	fs := flag.NewFlagSet("export hurl", flag.ExitOnError)
+	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", "./mocks"), "Path to mocks directory")
+	outFile := fs.String("out", "", "Output .hurl file path (empty = stdout)")
+	routeID := fs.String("route", "", "Optional single route ID to export")
+	baseURL := fs.String("base-url", "{{base_url}}", "Base URL prefix for trigger requests (e.g. http://localhost:4000)")
+	scenario := fs.String("scenario", "", "Optional scenario to export instead of defaults")
+	includeChains := fs.Bool("include-chains", true, "Include ## Chain steps as sequential entries")
+	_ = fs.Parse(args)
+
+	if !watcher.Exists(*mocksDir) {
+		return fmt.Errorf("mocks directory %q does not exist", *mocksDir)
+	}
+	loaded, err := parser.LoadDirectory(*mocksDir)
+	if err != nil {
+		return err
+	}
+
+	routes := loaded.Defaults
+	if strings.TrimSpace(*scenario) != "" {
+		sc, ok := loaded.Scenarios[*scenario]
+		if !ok {
+			return fmt.Errorf("scenario %q not found", *scenario)
+		}
+		routes = sc.Routes
+	}
+
+	data, warnings, err := hurl.ExportHurl(routes, hurl.ExportOptions{
+		BaseURL:       *baseURL,
+		RouteID:       strings.TrimSpace(*routeID),
+		Scenario:      strings.TrimSpace(*scenario),
+		IncludeChains: *includeChains,
+	})
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+
+	if strings.TrimSpace(*outFile) == "" {
+		_, err = os.Stdout.Write(data)
+		return err
+	}
+	if err := os.WriteFile(*outFile, data, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("Exported Hurl file to %s\n", *outFile)
+	return nil
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", ""), "Mocks directory (empty = pure runtime mode)")
+	stateDBPath := fs.String("state-db", envStr("MOCKWAY_STATE_DB", ""), "Optional SQLite file path to persist runtime state across restarts")
 	host := fs.String("host", envStr("MOCKWAY_HOST", "0.0.0.0"), "Bind host")
 	port := fs.Int("port", envInt("MOCKWAY_PORT", 4000), "Data Plane port (or unified port in --single-port mode)")
 	adminPort := fs.Int("admin-port", envInt("MOCKWAY_ADMIN_PORT", 4001), "Control Plane port (ignored with --single-port)")
@@ -246,10 +508,31 @@ func runServe(args []string) error {
 		ins.RecordAudit(&ev)
 		lg.LogAudit(context.Background(), &ev)
 	})
+
+	if strings.TrimSpace(*stateDBPath) != "" {
+		backend, err := state.OpenSQLite(*stateDBPath)
+		if err != nil {
+			return fmt.Errorf("open state db %q: %w", *stateDBPath, err)
+		}
+		warnings, err := st.AttachBackend(rootCtx, backend)
+		if err != nil {
+			_ = backend.Close()
+			return fmt.Errorf("load state db %q: %w", *stateDBPath, err)
+		}
+		for _, w := range warnings {
+			lg.Slog().Warn(w, "component", "loader", "state_db", *stateDBPath)
+		}
+		// Explicit CLI --fallback-proxy flag overrides persisted state and updates DB.
+		if *fallbackProxy != "" {
+			st.UpdateFallbackProxy(cfg.FallbackProxy)
+		}
+	}
+
 	st.StartReaper(rootCtx, 5*time.Second)
 
 	if *scenario != "" {
 		if err := st.ActivateScenario(*scenario); err != nil {
+			_ = st.CloseBackend()
 			return fmt.Errorf("activate initial scenario %q: %w", *scenario, err)
 		}
 	}
@@ -336,6 +619,7 @@ func runServe(args []string) error {
 	}
 
 	dp := server.NewDataPlane(st, chainEng, ins, lg, tel)
+	dp.SetShutdownContext(rootCtx)
 
 	var servers []*http.Server
 	dataAddr := fmt.Sprintf("%s:%d", *host, *port)
@@ -359,7 +643,11 @@ func runServe(args []string) error {
 			}
 			dp.ServeHTTP(w, r)
 		})
-		servers = append(servers, &http.Server{Addr: dataAddr, Handler: rootHandler})
+		servers = append(servers, &http.Server{
+			Addr:              dataAddr,
+			Handler:           rootHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+		})
 		adminAddr = dataAddr + prefix
 	} else {
 		adm := admin.New(rootCtx, "/_admin", *mocksDir, st, chainEng, ins, lg, tel, reloadFn)
@@ -374,8 +662,8 @@ func runServe(args []string) error {
 		})
 		adminAddr = fmt.Sprintf("%s:%d", *host, *adminPort)
 		servers = append(servers,
-			&http.Server{Addr: dataAddr, Handler: dp},
-			&http.Server{Addr: adminAddr, Handler: adminMux},
+			&http.Server{Addr: dataAddr, Handler: dp, ReadHeaderTimeout: 10 * time.Second},
+			&http.Server{Addr: adminAddr, Handler: adminMux, ReadHeaderTimeout: 10 * time.Second},
 		)
 	}
 
@@ -432,10 +720,15 @@ func runServe(args []string) error {
 	}
 	srvWG.Wait()
 
+	streamsDrained := dp.WaitStreams(*shutdownTimeout)
 	drained := chainEng.Wait(*shutdownTimeout)
+	if err := st.CloseBackend(); err != nil {
+		lg.Slog().Error("failed to close state db cleanly", "component", "lifecycle", "error", err.Error())
+	}
 	lg.Slog().Info("mockway stopped",
 		"component", "lifecycle",
 		"event", "shutdown",
+		"active_streams_drained", streamsDrained,
 		"active_chains_drained", drained,
 	)
 	return nil
