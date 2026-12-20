@@ -2,6 +2,28 @@
 
 All notable changes to **mockway** are documented in this file.
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- **Multi-directory layered `--mocks` overlays**: repeat `--mocks` (or pass a path-list via `MOCKWAY_MOCKS_DIR` separated by `:` / `;`) across `serve`, `validate`, `list`, `export openapi`, and `export hurl` to compose base platform mocks with squad/service overrides (later directories override earlier ones by route `id`; duplicate IDs within the same directory remain validation errors). Multi-directory `--watch` hot-reload (`watcher.WatchDirs`) watches all local directories with unified debouncing.
+- **Git Repository Sync (`internal/gitsync`)**: pure-Go (`github.com/go-git/go-git/v5`, `CGO_ENABLED=0` distroless-compatible) Git source synced as the base layer beneath local `--mocks` overlays and runtime overrides:
+  - Supports public and private repositories via **HTTPS Token/Deploy Token** (`--git-token`, `--git-token-file`, `--git-username`) or **SSH Deploy Key** (`--git-ssh-key`, `--git-ssh-key-file`, `--git-ssh-passphrase`, `--git-ssh-known-hosts`, `--git-ssh-insecure-ignore-host-key`), plus `--git-ref`, `--git-path` (monorepo subdirectory), and `--git-cache-dir`.
+  - Fast `ls-remote` change detection + shallow clone (`Depth: 1`) into atomic slot swaps, plus automatic **GitHub/GitLab HTTP Archive `.tar.gz` fallback with `ETag`/`304 Not Modified`** (supporting SHA-256 repositories) with zip-slip and 100 MB decompression guards.
+  - Periodic polling (`--git-poll`), manual sync (`POST /_admin/git/sync` & `POST /_admin/reload`), and dedicated push webhook receiver (`POST /_admin/webhooks/git` with GitHub `X-Hub-Signature-256` HMAC, GitLab `X-Gitlab-Token`, and `--git-ref` branch filtering, independent of `--admin-token`).
+  - `GET /_admin/status` exposes `mocks_dirs` and sanitized `git_sync` status; embedded Web UI shows a live `Git: <ref>@<sha>` badge and updates the reload button to `Sync & Reload`.
+- **Documentation & Web UI UX upgrades**:
+  - Dedicated cookbook [Mock Language Guide](./docs/mock-language.md), visual [Embedded Web UI Guide](./docs/web-ui.md) with real screenshots, [Examples Walkthrough](./examples/README.md), and Section 13 in [CLI, Admin API & Deployment Guide](./docs/usage.md) covering layered `--mocks`, Git Sync, and corporate Docker Compose.
+  - Web UI starter templates in `+ New Route`, live Markdown preview (`POST /_admin/routes/preview-markdown`), offline `? DSL Help` drawer, `Copy curl`, pure-runtime onboarding card, and URL hash deep-links.
+- **Benchmark suite (`internal/bench`)**: added CPU, memory, allocation, and parallel throughput benchmarks for route matching (50 & 500 routes), strict contract validation, JSON template rendering, layered store resolution, and full `DataPlane.ServeHTTP` pipelines.
+
+### Performance
+- **Layered `Store.Resolve` `RLock` fast-path**: switched hot-path resolution from exclusive `Mutex.Lock` + per-request `CloneRoute` to lock-scalable `RLock` with zero-allocation slice scanning (write-lock fallback only when evicting TTL-expired routes or decrementing `times`) — **39.3× faster** parallel store resolution (~602k ops/s).
+- **Zero-allocation path matcher & cached regex/`when` compilation**: eliminated per-route `strings.Split` and premature map allocations in `matcher.matchPath` (0 B/op per non-matching route), cached compiled `*regexp.Regexp` in `matcher` and `validator`, and cached compiled `expr` `*Program`s (bounded `sync.Map`).
+- **Eliminated per-request `os.Environ()` scan**: removed unconditional `currentEnvMap()` allocation from `DataPlane.ServeHTTP` (templates fall back to `os.Getenv`, `when` loads lazily only if referencing `env`).
+- **O(1) Inspector ring buffer & idle zero-alloc broadcast**: skipped `json.Marshal` and locks when there are 0 SSE subscribers or no JSONL sink, and replaced slice shifting with a fixed circular ring buffer.
+- **Faster JSON template rendering**: single-token fast-path, direct formatting for safe strings/primitives, and single `crypto/rand.Read` stack buffer for `random_id`.
+- **Net end-to-end impact**: `DataPlane_SimpleMock_Parallel` **4.1× faster** (~191k req/s), `DataPlane_500Routes_StrictContract_Parallel` **15.7× faster** (~54k req/s) with **-87.9% memory allocations**, and static binary RSS of **~19.4 MB idle / ~28.5 MB peak** under 20k concurrent TCP requests.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

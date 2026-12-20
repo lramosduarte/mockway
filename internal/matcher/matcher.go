@@ -2,15 +2,44 @@ package matcher
 
 import (
 	"fmt"
+	"os"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lramosduarte/mockway/internal/domain"
 	"github.com/lramosduarte/mockway/internal/expr"
 )
+
+const maxRegexCache = 4096
+
+var (
+	regexCache     sync.Map // string -> *regexp.Regexp
+	regexCacheSize atomic.Int64
+
+	emptyAnyMap = map[string]any{}
+	emptyStrMap = map[string]string{}
+)
+
+func compileCachedRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := regexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if regexCacheSize.Load() < maxRegexCache {
+		if _, loaded := regexCache.LoadOrStore(pattern, re); !loaded {
+			regexCacheSize.Add(1)
+		}
+	}
+	return re, nil
+}
 
 // RequestData holds the normalized parts of an incoming HTTP request used for matching.
 type RequestData struct {
@@ -72,8 +101,8 @@ func MatchRoute(route *domain.Route, req *RequestData, isRuntime bool) (MatchRes
 	if route == nil || req == nil {
 		return MatchResult{}, false
 	}
-	method := strings.ToUpper(strings.TrimSpace(route.Match.Method))
-	if method != "ANY" && method != strings.ToUpper(req.Method) {
+	method := strings.TrimSpace(route.Match.Method)
+	if !strings.EqualFold(method, "ANY") && !strings.EqualFold(method, req.Method) {
 		return MatchResult{}, false
 	}
 
@@ -84,7 +113,7 @@ func MatchRoute(route *domain.Route, req *RequestData, isRuntime bool) (MatchRes
 
 	// Headers (case-insensitive keys)
 	for k, rule := range route.Match.Headers {
-		val, exists := req.Headers[strings.ToLower(k)]
+		val, exists := lookupHeaderLower(req.Headers, k)
 		if !matchValueRule(val, exists, rule) {
 			return MatchResult{}, false
 		}
@@ -113,10 +142,13 @@ func MatchRoute(route *domain.Route, req *RequestData, isRuntime bool) (MatchRes
 
 	// Conditional expression `match.when`
 	whenCount := 0
-	if strings.TrimSpace(route.Match.When) != "" {
+	if when := strings.TrimSpace(route.Match.When); when != "" {
 		whenCount = 1
+		if req.Env == nil && strings.Contains(when, "env") {
+			req.Env = loadOSEnvMap()
+		}
 		env := BuildExprEnv(req, params)
-		matched, err := expr.EvalString(route.Match.When, env)
+		matched, err := expr.EvalString(when, env)
 		if err != nil || !matched {
 			return MatchResult{}, false
 		}
@@ -140,26 +172,58 @@ func MatchRoute(route *domain.Route, req *RequestData, isRuntime bool) (MatchRes
 	}, true
 }
 
+func lookupHeaderLower(headers map[string]string, key string) (string, bool) {
+	if headers == nil {
+		return "", false
+	}
+	if isLowerASCII(key) {
+		v, ok := headers[key]
+		return v, ok
+	}
+	v, ok := headers[strings.ToLower(key)]
+	return v, ok
+}
+
+func isLowerASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func loadOSEnvMap() map[string]string {
+	entries := os.Environ()
+	out := make(map[string]string, len(entries))
+	for _, kv := range entries {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			out[kv[:idx]] = kv[idx+1:]
+		}
+	}
+	return out
+}
+
 // BuildExprEnv builds the expression/template `req` map from RequestData and path params.
 func BuildExprEnv(req *RequestData, params map[string]string) map[string]any {
 	body := req.BodyJSON
 	if body == nil {
-		body = map[string]any{}
+		body = emptyAnyMap
 	}
 	headers := req.Headers
 	if headers == nil {
-		headers = map[string]string{}
+		headers = emptyStrMap
 	}
 	query := req.Query
 	if query == nil {
-		query = map[string]string{}
+		query = emptyStrMap
 	}
 	if params == nil {
-		params = map[string]string{}
+		params = emptyStrMap
 	}
 	envMap := req.Env
 	if envMap == nil {
-		envMap = map[string]string{}
+		envMap = emptyStrMap
 	}
 	return map[string]any{
 		"req": map[string]any{
@@ -171,7 +235,9 @@ func BuildExprEnv(req *RequestData, params map[string]string) map[string]any {
 			"body":     body,
 			"body_raw": req.BodyRaw,
 		},
-		"env": envMap,
+		"res":   emptyAnyMap,
+		"steps": emptyAnyMap,
+		"env":   envMap,
 	}
 }
 
@@ -179,8 +245,8 @@ func normalizePath(p string) string {
 	if p == "" {
 		return "/"
 	}
-	if len(p) > 1 {
-		p = strings.TrimRight(p, "/")
+	for len(p) > 1 && p[len(p)-1] == '/' {
+		p = p[:len(p)-1]
 	}
 	if p == "" {
 		return "/"
@@ -188,58 +254,112 @@ func normalizePath(p string) string {
 	return p
 }
 
-func splitPath(p string) []string {
-	n := normalizePath(p)
-	if n == "/" {
-		return nil
+func nextSegment(s string, pos int) (seg string, nextPos int, hasMore bool) {
+	if pos >= len(s) {
+		return "", pos, false
 	}
-	return strings.Split(strings.TrimPrefix(n, "/"), "/")
+	idx := strings.IndexByte(s[pos:], '/')
+	if idx < 0 {
+		return s[pos:], len(s), true
+	}
+	return s[pos : pos+idx], pos + idx + 1, true
 }
 
 func matchPath(pattern, actual string) (params map[string]string, hasWildcard bool, staticSegs, totalSegs int, ok bool) {
-	patSegs := splitPath(pattern)
-	actSegs := splitPath(actual)
-	params = map[string]string{}
+	pat := normalizePath(pattern)
+	act := normalizePath(actual)
 
-	if len(patSegs) == 0 {
-		return params, false, 0, 0, len(actSegs) == 0
+	if pat == "/" {
+		return nil, false, 0, 0, act == "/"
 	}
-
-	lastIsWildcard := patSegs[len(patSegs)-1] == "*"
-	if lastIsWildcard {
-		prefix := patSegs[:len(patSegs)-1]
-		if len(actSegs) < len(prefix) {
-			return nil, false, 0, 0, false
+	if act == "/" {
+		// Pattern is non-root; only "/*" can match root with empty wildcard remainder
+		if pat == "/*" {
+			return map[string]string{"*": ""}, true, 0, 0, true
 		}
-		for i, seg := range prefix {
-			if strings.HasPrefix(seg, ":") && len(seg) > 1 {
-				params[seg[1:]] = actSegs[i]
-			} else if seg == actSegs[i] {
-				staticSegs++
-			} else {
-				return nil, false, 0, 0, false
-			}
-		}
-		params["*"] = strings.Join(actSegs[len(prefix):], "/")
-		return params, true, staticSegs, len(prefix), true
-	}
-
-	if len(patSegs) != len(actSegs) {
 		return nil, false, 0, 0, false
 	}
-	for i, seg := range patSegs {
-		if strings.HasPrefix(seg, ":") && len(seg) > 1 {
-			if actSegs[i] == "" {
+
+	// Strip leading '/' once
+	if pat[0] == '/' {
+		pat = pat[1:]
+	}
+	if act[0] == '/' {
+		act = act[1:]
+	}
+
+	// Fast literal check when pattern has no ':' or '*'
+	if strings.IndexByte(pat, ':') < 0 && strings.IndexByte(pat, '*') < 0 {
+		if pat != act {
+			return nil, false, 0, 0, false
+		}
+		segs := strings.Count(pat, "/") + 1
+		return nil, false, segs, segs, true
+	}
+
+	pPos, aPos := 0, 0
+	// Two-phase zero-alloc match: first verify match & count params, only allocate params map on actual match!
+	paramCount := 0
+	for {
+		pSeg, pNext, pOk := nextSegment(pat, pPos)
+		if !pOk {
+			if aPos < len(act) {
 				return nil, false, 0, 0, false
 			}
-			params[seg[1:]] = actSegs[i]
-		} else if seg == actSegs[i] {
+			break
+		}
+		if pSeg == "*" && pNext >= len(pat) {
+			hasWildcard = true
+			paramCount++
+			break
+		}
+		aSeg, aNext, aOk := nextSegment(act, aPos)
+		if !aOk {
+			return nil, false, 0, 0, false
+		}
+		if len(pSeg) > 1 && pSeg[0] == ':' {
+			if aSeg == "" {
+				return nil, false, 0, 0, false
+			}
+			paramCount++
+		} else if pSeg == aSeg {
 			staticSegs++
 		} else {
 			return nil, false, 0, 0, false
 		}
+		totalSegs++
+		pPos = pNext
+		aPos = aNext
 	}
-	return params, false, staticSegs, len(patSegs), true
+
+	if paramCount == 0 {
+		return nil, hasWildcard, staticSegs, totalSegs, true
+	}
+
+	// Matched! Now extract params into a pre-sized map.
+	params = make(map[string]string, paramCount)
+	pPos, aPos = 0, 0
+	for {
+		pSeg, pNext, pOk := nextSegment(pat, pPos)
+		if !pOk {
+			break
+		}
+		if pSeg == "*" && pNext >= len(pat) {
+			if aPos < len(act) {
+				params["*"] = act[aPos:]
+			} else {
+				params["*"] = ""
+			}
+			break
+		}
+		aSeg, aNext, _ := nextSegment(act, aPos)
+		if len(pSeg) > 1 && pSeg[0] == ':' {
+			params[pSeg[1:]] = aSeg
+		}
+		pPos = pNext
+		aPos = aNext
+	}
+	return params, hasWildcard, staticSegs, totalSegs, true
 }
 
 func matchValueRule(actual string, exists bool, rule string) bool {
@@ -254,7 +374,7 @@ func matchValueRule(actual string, exists bool, rule string) bool {
 		if !exists {
 			return false
 		}
-		re, err := regexp.Compile(rule[2 : len(rule)-1])
+		re, err := compileCachedRegex(rule[2 : len(rule)-1])
 		if err != nil {
 			return false
 		}

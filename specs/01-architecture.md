@@ -16,7 +16,7 @@
 ### Architectural Constraints
 - **Single binary**: the Web UI is embedded via `//go:embed` — no desktop UI, no Node runtime in production.
 - **API-first**: every UI capability is backed by the Admin API (`/_admin/*`).
-- **Zero mandatory external dependencies**: starts with just a `mocks/` directory (or no directory at all in pure runtime mode). Optional persistence (`--state-db`) and WebSocket mocking use pure-Go libraries (`modernc.org/sqlite`, `github.com/coder/websocket`) to keep `CGO_ENABLED=0` static builds intact.
+- **Zero mandatory external dependencies**: starts with just a `mocks/` directory (or no directory at all in pure runtime mode). Optional persistence (`--state-db`), WebSocket mocking, and Git repository sync use pure-Go libraries (`modernc.org/sqlite`, `github.com/coder/websocket`, `github.com/go-git/go-git/v5`) to keep `CGO_ENABLED=0` static builds intact.
 - **Graceful shutdown**: on `SIGINT`/`SIGTERM`, stops accepting new connections, drains in-flight HTTP requests, closes active SSE/WebSocket streams (sending WebSocket `1001 Going Away`), flushes optional SQLite state writes, and cancels/drains active webhook chains within `--shutdown-timeout` (default `10s`).
 
 ---
@@ -129,7 +129,8 @@ mockway/
 │   ├── telemetry/               # OTEL TracerProvider, W3C TraceContext/Baggage propagators & OTLP exporter
 │   ├── server/                  # Data Plane HTTP handler (mock, proxy, validation, SSE & WebSocket streams, chain dispatch)
 │   ├── admin/                   # Admin API handlers, OpenAPI export, SSE stream & audit recording
-│   ├── watcher/                 # Optional file watcher (--watch) for local hot-reload
+│   ├── watcher/                 # Optional file watcher (--watch) for local multi-dir hot-reload
+│   ├── gitsync/                 # Optional pure-Go Git repository sync (--git-repo, HTTPS/SSH, polling, HTTP archive fallback)
 │   └── ui/                      # Embedded HTML/CSS/JS assets via //go:embed
 ├── specs/                       # Normative specifications (this directory)
 ├── docs/                        # Practical user guide
@@ -180,7 +181,21 @@ mockway export hurl --mocks ./mocks [--route <id>] [--out ./flow.hurl] [--base-u
 
 | CLI Flag | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
-| `--mocks` | `MOCKWAY_MOCKS_DIR` | `""` | Path to mocks directory (`default/`, `scenarios/`, `_config.yaml`). Empty = pure runtime mode. |
+| `--mocks` | `MOCKWAY_MOCKS_DIR` | `""` | Path(s) to mocks directory (`default/`, `scenarios/`, `_config.yaml`). Repeatable flag (`--mocks /base --mocks /squad`) or colon-separated env (`:` / OS path list separator); later directories override earlier ones by route `id`. Empty = pure runtime mode. |
+| `--git-repo` | `MOCKWAY_GIT_REPO` | `""` | Optional Git repository URL (`https://...` or `git@...`) synced as the base mocks source (works with public and private repos, pure-Go in `distroless`). |
+| `--git-ref` | `MOCKWAY_GIT_REF` | `""` | Optional Git branch or tag to track (empty = repository default branch). |
+| `--git-path` | `MOCKWAY_GIT_PATH` | `""` | Optional subdirectory inside the Git repository containing `default/` and `scenarios/` (e.g., `mocks`). |
+| `--git-cache-dir` | `MOCKWAY_GIT_CACHE_DIR` | `""` | Optional local cache directory for Git sync working tree (defaults to a managed temporary directory). |
+| `--git-token` | `MOCKWAY_GIT_TOKEN` | `""` | Optional HTTPS token (PAT / Fine-Grained Token / GitLab Deploy Token) for private Git repositories. |
+| `--git-token-file` | `MOCKWAY_GIT_TOKEN_FILE` | `""` | Optional path to a file containing the HTTPS Git token (for K8s Secrets / Vault). |
+| `--git-username` | `MOCKWAY_GIT_USERNAME` | `x-access-token` | HTTPS username paired with `--git-token` (e.g., `oauth2` for GitLab). |
+| `--git-ssh-key-file` | `MOCKWAY_GIT_SSH_KEY_FILE` | `""` | Optional path to an SSH private key (Deploy Key) for private `git@` repositories. |
+| `--git-ssh-key` | `MOCKWAY_GIT_SSH_KEY` | `""` | Optional inline PEM SSH private key for private `git@` repositories. |
+| `--git-ssh-passphrase` | `MOCKWAY_GIT_SSH_PASSPHRASE` | `""` | Optional passphrase for encrypted SSH private keys. |
+| `--git-ssh-known-hosts` | `MOCKWAY_GIT_SSH_KNOWN_HOSTS` | `""` | Optional `known_hosts` file path for strict SSH host key verification. |
+| `--git-ssh-insecure-ignore-host-key` | `MOCKWAY_GIT_SSH_INSECURE_IGNORE_HOST_KEY` | `false` | Skip SSH host key verification when `known_hosts` is not provided. |
+| `--git-poll` | `MOCKWAY_GIT_POLL` | `0s` | Periodic remote check interval (e.g., `60s`; `0s` = sync at boot + manual/webhook only). |
+| `--git-webhook-secret` | `MOCKWAY_GIT_WEBHOOK_SECRET` | `""` | Dedicated secret enabling `POST /_admin/webhooks/git` (GitHub `X-Hub-Signature-256`, GitLab `X-Gitlab-Token`, or `X-Webhook-Secret`). |
 | `--state-db` | `MOCKWAY_STATE_DB` | `""` | Optional SQLite file path to persist runtime routes, runtime scenarios, active scenario, and runtime fallback proxy overrides across restarts. |
 | `--host` | `MOCKWAY_HOST` | `0.0.0.0` | HTTP bind interface |
 | `--port` | `MOCKWAY_PORT` | `4000` | Data Plane port (or unified port when `--single-port` is enabled) |

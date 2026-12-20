@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -123,21 +122,32 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID = domain.NewID("req")
 	}
 
-	// Read request body
+	// Read request body (skip allocation when empty)
 	var bodyBytes []byte
-	if r.Body != nil {
+	if r.Body != nil && r.Body != http.NoBody {
 		bodyBytes, _ = io.ReadAll(r.Body)
 		_ = r.Body.Close()
 	}
 
-	flatHeaders := make(map[string]string, len(r.Header))
-	for k, vals := range r.Header {
-		flatHeaders[strings.ToLower(k)] = strings.Join(vals, ", ")
+	var flatHeaders map[string]string
+	if len(r.Header) > 0 {
+		flatHeaders = make(map[string]string, len(r.Header))
+		for k, vals := range r.Header {
+			if len(vals) == 1 {
+				flatHeaders[strings.ToLower(k)] = vals[0]
+			} else {
+				flatHeaders[strings.ToLower(k)] = strings.Join(vals, ", ")
+			}
+		}
 	}
-	flatQuery := make(map[string]string, len(r.URL.Query()))
-	for k, vals := range r.URL.Query() {
-		if len(vals) > 0 {
-			flatQuery[k] = vals[0]
+	var flatQuery map[string]string
+	if r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		flatQuery = make(map[string]string, len(q))
+		for k, vals := range q {
+			if len(vals) > 0 {
+				flatQuery[k] = vals[0]
+			}
 		}
 	}
 
@@ -158,7 +168,6 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Headers:  flatHeaders,
 		BodyJSON: decodedBody,
 		BodyRaw:  string(bodyBytes),
-		Env:      currentEnvMap(),
 	}
 
 	// Capture bounded request body for Inspector
@@ -551,15 +560,4 @@ func (dp *DataPlane) finalize(ctx context.Context, ev *domain.TrafficEvent, span
 	if dp.log != nil {
 		dp.log.LogTraffic(ctx, ev)
 	}
-}
-
-func currentEnvMap() map[string]string {
-	entries := os.Environ()
-	out := make(map[string]string, len(entries))
-	for _, kv := range entries {
-		if idx := strings.IndexByte(kv, '='); idx > 0 {
-			out[kv[:idx]] = kv[idx+1:]
-		}
-	}
-	return out
 }

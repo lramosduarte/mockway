@@ -113,57 +113,145 @@ func LoadConfig(mocksDir string) (domain.Config, error) {
 	return cfg, nil
 }
 
-// LoadDirectory loads and validates _config.yaml, default/, and scenarios/ from mocksDir.
+// LoadDirectory loads and validates _config.yaml, default/, and scenarios/ from a single mocksDir.
 func LoadDirectory(mocksDir string) (*LoadedMocks, error) {
+	if strings.TrimSpace(mocksDir) == "" {
+		return &LoadedMocks{
+			Config:    domain.DefaultConfig(),
+			Scenarios: map[string]*domain.Scenario{},
+		}, nil
+	}
+	return LoadDirectories([]string{mocksDir})
+}
+
+// LoadDirectories loads and merges multiple mocks directories left-to-right.
+// Later directories override earlier ones when routes share the same ID (both in default/
+// and within matching scenarios/<name>/), and _config.yaml files are merged incrementally.
+// Duplicate route IDs within the SAME directory remain validation errors.
+func LoadDirectories(dirs []string) (*LoadedMocks, error) {
 	out := &LoadedMocks{
 		Config:    domain.DefaultConfig(),
 		Scenarios: map[string]*domain.Scenario{},
 	}
-	if mocksDir == "" {
+
+	var cleanDirs []string
+	for _, d := range dirs {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			cleanDirs = append(cleanDirs, trimmed)
+		}
+	}
+	if len(cleanDirs) == 0 {
 		return out, nil
 	}
 
-	cfg, err := LoadConfig(mocksDir)
-	if err != nil {
-		out.Result.AddError(filepath.Join(mocksDir, "_config.yaml"), "", "_config.yaml", err.Error())
-		return out, err
+	// 1. Merge _config.yaml files left-to-right so routes validate against final merged config (e.g. auth_presets).
+	cfg := domain.DefaultConfig()
+	for _, dir := range cleanDirs {
+		path := filepath.Join(dir, "_config.yaml")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			out.Result.AddError(path, "", "_config.yaml", fmt.Sprintf("read %s: %v", path, err))
+			return out, fmt.Errorf("read %s: %w", path, err)
+		}
+		if err := yaml.Unmarshal(raw, &cfg); err != nil {
+			out.Result.AddError(path, "", "_config.yaml", fmt.Sprintf("parse %s: %v", path, err))
+			return out, fmt.Errorf("parse %s: %w", path, err)
+		}
 	}
+	normalizeConfigDefaults(&cfg)
 	out.Config = cfg
 
-	// Load default/
-	defaultDir := filepath.Join(mocksDir, "default")
-	if info, err := os.Stat(defaultDir); err == nil && info.IsDir() {
-		routes := loadRoutesTree(defaultDir, mocksDir, domain.LayerDefault, "", &cfg, &out.Result)
-		out.Defaults = routes
-	}
+	// 2. Load and merge default/ and scenarios/ left-to-right.
+	defaultByID := map[string]*domain.Route{}
+	defaultOrder := []string{}
+	scenarioByName := map[string]map[string]*domain.Route{}
 
-	// Load scenarios/<name>/
-	scenariosDir := filepath.Join(mocksDir, "scenarios")
-	if entries, err := os.ReadDir(scenariosDir); err == nil {
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
+	for _, dir := range cleanDirs {
+		defaultDir := filepath.Join(dir, "default")
+		if info, err := os.Stat(defaultDir); err == nil && info.IsDir() {
+			routes := loadRoutesTree(defaultDir, dir, domain.LayerDefault, "", &cfg, &out.Result)
+			for _, r := range routes {
+				if _, exists := defaultByID[r.ID]; !exists {
+					defaultOrder = append(defaultOrder, r.ID)
+				}
+				defaultByID[r.ID] = r
 			}
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-				continue
-			}
-			if !scenarioRe.MatchString(name) {
-				out.Result.AddError(filepath.Join("scenarios", name), "", "scenario", fmt.Sprintf("invalid scenario name %q", name))
-				continue
-			}
-			scDir := filepath.Join(scenariosDir, name)
-			routes := loadRoutesTree(scDir, mocksDir, domain.LayerScenario, name, &cfg, &out.Result)
-			out.Scenarios[name] = &domain.Scenario{
-				Name:   name,
-				Source: "disk",
-				Routes: routes,
+		}
+
+		scenariosDir := filepath.Join(dir, "scenarios")
+		if entries, err := os.ReadDir(scenariosDir); err == nil {
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+					continue
+				}
+				if !scenarioRe.MatchString(name) {
+					out.Result.AddError(filepath.Join("scenarios", name), "", "scenario", fmt.Sprintf("invalid scenario name %q", name))
+					continue
+				}
+				scDir := filepath.Join(scenariosDir, name)
+				routes := loadRoutesTree(scDir, dir, domain.LayerScenario, name, &cfg, &out.Result)
+				if scenarioByName[name] == nil {
+					scenarioByName[name] = map[string]*domain.Route{}
+				}
+				for _, r := range routes {
+					scenarioByName[name][r.ID] = r
+				}
 			}
 		}
 	}
 
+	out.Defaults = make([]*domain.Route, 0, len(defaultOrder))
+	for _, id := range defaultOrder {
+		out.Defaults = append(out.Defaults, defaultByID[id])
+	}
+
+	for name, rMap := range scenarioByName {
+		ids := make([]string, 0, len(rMap))
+		for id := range rMap {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		routes := make([]*domain.Route, 0, len(ids))
+		for _, id := range ids {
+			routes = append(routes, rMap[id])
+		}
+		out.Scenarios[name] = &domain.Scenario{
+			Name:   name,
+			Source: "disk",
+			Routes: routes,
+		}
+	}
+
 	return out, nil
+}
+
+func normalizeConfigDefaults(cfg *domain.Config) {
+	if cfg.Bypass.Header == "" {
+		cfg.Bypass.Header = "X-Mock-Bypass"
+	}
+	if cfg.ScenarioHeader == "" {
+		cfg.ScenarioHeader = "X-Mock-Scenario"
+	}
+	if cfg.Inspector.MaxEvents <= 0 {
+		cfg.Inspector.MaxEvents = 500
+	}
+	if cfg.Inspector.MaxBodyBytes <= 0 {
+		cfg.Inspector.MaxBodyBytes = 262144
+	}
+	if cfg.FallbackProxy.Timeout == "" {
+		cfg.FallbackProxy.Timeout = "15s"
+	}
+	if cfg.AuthPresets == nil {
+		cfg.AuthPresets = map[string]domain.AuthConfig{}
+	}
 }
 
 func loadRoutesTree(rootDir, mocksRoot string, layer domain.Layer, scenario string, cfg *domain.Config, res *ValidationResult) []*domain.Route {

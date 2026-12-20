@@ -20,6 +20,7 @@ import (
 	"github.com/lramosduarte/mockway/internal/admin"
 	"github.com/lramosduarte/mockway/internal/chain"
 	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/gitsync"
 	"github.com/lramosduarte/mockway/internal/hurl"
 	"github.com/lramosduarte/mockway/internal/inspector"
 	"github.com/lramosduarte/mockway/internal/logging"
@@ -89,14 +90,18 @@ Usage:
 
 func runValidate(args []string) error {
 	fs := flag.NewFlagSet("validate", flag.ExitOnError)
-	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", "./mocks"), "Path to mocks directory")
+	var mocksDirs multiPathFlag
+	fs.Var(&mocksDirs, "mocks", "Path(s) to mocks directory (repeatable; later overrides earlier)")
 	strict := fs.Bool("strict", false, "Treat warnings as errors")
 	_ = fs.Parse(args)
 
-	if !watcher.Exists(*mocksDir) {
-		return fmt.Errorf("mocks directory %q does not exist", *mocksDir)
+	dirs := resolveMocksDirs(mocksDirs, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
+	for _, d := range dirs {
+		if !watcher.Exists(d) {
+			return fmt.Errorf("mocks directory %q does not exist", d)
+		}
 	}
-	loaded, err := parser.LoadDirectory(*mocksDir)
+	loaded, err := parser.LoadDirectories(dirs)
 	if err != nil && !loaded.Result.HasErrors() {
 		return err
 	}
@@ -116,20 +121,24 @@ func runValidate(args []string) error {
 	}
 
 	fmt.Printf("OK: validated %d default route(s) and %d scenario(s) in %s (%d warnings)\n",
-		len(loaded.Defaults), len(loaded.Scenarios), *mocksDir, len(loaded.Result.Warnings))
+		len(loaded.Defaults), len(loaded.Scenarios), strings.Join(dirs, ", "), len(loaded.Result.Warnings))
 	return nil
 }
 
 func runList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
-	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", "./mocks"), "Path to mocks directory")
+	var mocksDirs multiPathFlag
+	fs.Var(&mocksDirs, "mocks", "Path(s) to mocks directory (repeatable; later overrides earlier)")
 	format := fs.String("format", "table", "Output format: table | json")
 	_ = fs.Parse(args)
 
-	if !watcher.Exists(*mocksDir) {
-		return fmt.Errorf("mocks directory %q does not exist", *mocksDir)
+	dirs := resolveMocksDirs(mocksDirs, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
+	for _, d := range dirs {
+		if !watcher.Exists(d) {
+			return fmt.Errorf("mocks directory %q does not exist", d)
+		}
 	}
-	loaded, err := parser.LoadDirectory(*mocksDir)
+	loaded, err := parser.LoadDirectories(dirs)
 	if err != nil {
 		return err
 	}
@@ -252,7 +261,8 @@ func runExport(args []string) error {
 	}
 
 	fs := flag.NewFlagSet("export openapi", flag.ExitOnError)
-	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", "./mocks"), "Path to mocks directory")
+	var mocksFlag multiPathFlag
+	fs.Var(&mocksFlag, "mocks", "Path to mocks directory (repeatable; later overrides earlier)")
 	outFile := fs.String("out", "", "Output file path (empty = stdout)")
 	format := fs.String("format", "yaml", "Output format: yaml | json")
 	title := fs.String("title", "Mockway API", "OpenAPI info.title")
@@ -262,10 +272,13 @@ func runExport(args []string) error {
 	scenario := fs.String("scenario", "", "Export only a specific scenario")
 	_ = fs.Parse(args[1:])
 
-	if !watcher.Exists(*mocksDir) {
-		return fmt.Errorf("mocks directory %q does not exist", *mocksDir)
+	dirs := resolveMocksDirs(mocksFlag, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
+	for _, d := range dirs {
+		if !watcher.Exists(d) {
+			return fmt.Errorf("mocks directory %q does not exist", d)
+		}
 	}
-	loaded, err := parser.LoadDirectory(*mocksDir)
+	loaded, err := parser.LoadDirectories(dirs)
 	if err != nil {
 		return err
 	}
@@ -349,7 +362,8 @@ func runImportHurl(args []string) error {
 
 func runExportHurl(args []string) error {
 	fs := flag.NewFlagSet("export hurl", flag.ExitOnError)
-	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", "./mocks"), "Path to mocks directory")
+	var mocksFlag multiPathFlag
+	fs.Var(&mocksFlag, "mocks", "Path to mocks directory (repeatable; later overrides earlier)")
 	outFile := fs.String("out", "", "Output .hurl file path (empty = stdout)")
 	routeID := fs.String("route", "", "Optional single route ID to export")
 	baseURL := fs.String("base-url", "{{base_url}}", "Base URL prefix for trigger requests (e.g. http://localhost:4000)")
@@ -357,10 +371,13 @@ func runExportHurl(args []string) error {
 	includeChains := fs.Bool("include-chains", true, "Include ## Chain steps as sequential entries")
 	_ = fs.Parse(args)
 
-	if !watcher.Exists(*mocksDir) {
-		return fmt.Errorf("mocks directory %q does not exist", *mocksDir)
+	dirs := resolveMocksDirs(mocksFlag, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
+	for _, d := range dirs {
+		if !watcher.Exists(d) {
+			return fmt.Errorf("mocks directory %q does not exist", d)
+		}
 	}
-	loaded, err := parser.LoadDirectory(*mocksDir)
+	loaded, err := parser.LoadDirectories(dirs)
 	if err != nil {
 		return err
 	}
@@ -414,7 +431,22 @@ func splitCSV(raw string) []string {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	mocksDir := fs.String("mocks", envStr("MOCKWAY_MOCKS_DIR", ""), "Mocks directory (empty = pure runtime mode)")
+	var mocksFlag multiPathFlag
+	fs.Var(&mocksFlag, "mocks", "Mocks directory (repeatable; later overrides earlier; empty = pure runtime mode)")
+	gitRepo := fs.String("git-repo", envStr("MOCKWAY_GIT_REPO", ""), "Optional Git repository URL (public or private) synced as base mocks source")
+	gitRef := fs.String("git-ref", envStr("MOCKWAY_GIT_REF", ""), "Optional Git branch or tag to track (empty = default branch)")
+	gitPath := fs.String("git-path", envStr("MOCKWAY_GIT_PATH", ""), "Optional subdirectory inside Git repo containing default/ and scenarios/")
+	gitCacheDir := fs.String("git-cache-dir", envStr("MOCKWAY_GIT_CACHE_DIR", ""), "Optional local cache dir for Git sync working tree")
+	gitToken := fs.String("git-token", envStr("MOCKWAY_GIT_TOKEN", ""), "Optional HTTPS token (PAT / Deploy Token) for private Git repo")
+	gitTokenFile := fs.String("git-token-file", envStr("MOCKWAY_GIT_TOKEN_FILE", ""), "Optional file containing HTTPS Git token")
+	gitUsername := fs.String("git-username", envStr("MOCKWAY_GIT_USERNAME", "x-access-token"), "HTTPS username paired with --git-token")
+	gitSSHKeyFile := fs.String("git-ssh-key-file", envStr("MOCKWAY_GIT_SSH_KEY_FILE", ""), "Optional SSH private key file (Deploy Key) for private git@ repos")
+	gitSSHKey := fs.String("git-ssh-key", envStr("MOCKWAY_GIT_SSH_KEY", ""), "Optional inline PEM SSH private key")
+	gitSSHPassphrase := fs.String("git-ssh-passphrase", envStr("MOCKWAY_GIT_SSH_PASSPHRASE", ""), "Optional passphrase for encrypted SSH key")
+	gitSSHKnownHosts := fs.String("git-ssh-known-hosts", envStr("MOCKWAY_GIT_SSH_KNOWN_HOSTS", ""), "Optional known_hosts file path for SSH host key verification")
+	gitSSHInsecure := fs.Bool("git-ssh-insecure-ignore-host-key", envBool("MOCKWAY_GIT_SSH_INSECURE_IGNORE_HOST_KEY", false), "Skip SSH host key verification when known_hosts is not set")
+	gitPoll := fs.Duration("git-poll", envDuration("MOCKWAY_GIT_POLL", 0), "Optional Git polling interval (e.g. 60s; 0 = boot + manual/webhook only)")
+	gitWebhookSecret := fs.String("git-webhook-secret", envStr("MOCKWAY_GIT_WEBHOOK_SECRET", ""), "Dedicated secret enabling POST /_admin/webhooks/git (GitHub/GitLab push webhook)")
 	stateDBPath := fs.String("state-db", envStr("MOCKWAY_STATE_DB", ""), "Optional SQLite file path to persist runtime state across restarts")
 	host := fs.String("host", envStr("MOCKWAY_HOST", "0.0.0.0"), "Bind host")
 	port := fs.Int("port", envInt("MOCKWAY_PORT", 4000), "Data Plane port (or unified port in --single-port mode)")
@@ -436,16 +468,60 @@ func runServe(args []string) error {
 	shutdownTimeout := fs.Duration("shutdown-timeout", envDuration("MOCKWAY_SHUTDOWN_TIMEOUT", 10*time.Second), "Graceful shutdown timeout")
 	_ = fs.Parse(args)
 
-	// Load mocks directory if provided
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	localMocksDirs := resolveMocksDirs(mocksFlag, envStr("MOCKWAY_MOCKS_DIR", ""))
+
+	var gitSyncer *gitsync.Syncer
+	if strings.TrimSpace(*gitRepo) != "" {
+		var err error
+		gitSyncer, err = gitsync.New(gitsync.Config{
+			RepoURL:               *gitRepo,
+			Ref:                   *gitRef,
+			SubPath:               *gitPath,
+			CacheDir:              *gitCacheDir,
+			Token:                 *gitToken,
+			TokenFile:             *gitTokenFile,
+			Username:              *gitUsername,
+			SSHKey:                *gitSSHKey,
+			SSHKeyFile:            *gitSSHKeyFile,
+			SSHPassphrase:         *gitSSHPassphrase,
+			KnownHostsFile:        *gitSSHKnownHosts,
+			InsecureIgnoreHostKey: *gitSSHInsecure,
+			PollInterval:          *gitPoll,
+		})
+		if err != nil {
+			return fmt.Errorf("init git sync: %w", err)
+		}
+		defer func() { _ = gitSyncer.Close() }()
+		if _, _, err := gitSyncer.Sync(rootCtx); err != nil {
+			return fmt.Errorf("initial git sync: %w", err)
+		}
+	}
+
+	effectiveDirs := func() []string {
+		var dirs []string
+		if gitSyncer != nil {
+			if gd := gitSyncer.MocksDir(); gd != "" {
+				dirs = append(dirs, gd)
+			}
+		}
+		dirs = append(dirs, localMocksDirs...)
+		return dirs
+	}
+
+	// Load mocks directories (Git base + local --mocks overlays) if provided
 	loaded := &parser.LoadedMocks{
 		Config:    domain.DefaultConfig(),
 		Scenarios: map[string]*domain.Scenario{},
 	}
-	if *mocksDir != "" {
+	initDirs := effectiveDirs()
+	if len(initDirs) > 0 {
 		var err error
-		loaded, err = parser.LoadDirectory(*mocksDir)
+		loaded, err = parser.LoadDirectories(initDirs)
 		if err != nil {
-			return fmt.Errorf("load mocks directory %q: %w", *mocksDir, err)
+			return fmt.Errorf("load mocks directories %v: %w", initDirs, err)
 		}
 		if loaded.Result.HasErrors() {
 			for _, e := range loaded.Result.Errors {
@@ -482,9 +558,6 @@ func runServe(args []string) error {
 	if *otelService != "" {
 		cfg.Telemetry.ServiceName = *otelService
 	}
-
-	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stopSignals()
 
 	lg := logging.New(cfg.Logging, *logRedact, os.Stdout)
 	tel, err := telemetry.Init(rootCtx, cfg.Telemetry)
@@ -539,11 +612,12 @@ func runServe(args []string) error {
 
 	chainEng := chain.New(rootCtx, 100, tel, lg, ins, st.Config)
 
-	reloadFn := func() (*parser.LoadedMocks, error) {
-		if *mocksDir == "" {
-			return nil, fmt.Errorf("no --mocks directory configured")
+	reloadDiskOnlyFn := func() (*parser.LoadedMocks, error) {
+		dirs := effectiveDirs()
+		if len(dirs) == 0 {
+			return nil, fmt.Errorf("no --mocks directory or --git-repo configured")
 		}
-		fresh, err := parser.LoadDirectory(*mocksDir)
+		fresh, err := parser.LoadDirectories(dirs)
 		if err != nil {
 			return fresh, err
 		}
@@ -560,13 +634,97 @@ func runServe(args []string) error {
 		return fresh, nil
 	}
 
-	if *watchFiles && *mocksDir != "" {
-		watcher.WatchWithOptions(rootCtx, *mocksDir, watcher.Options{
+	gitSyncAndReloadFn := func(ctx context.Context) (bool, string, *parser.LoadedMocks, error) {
+		if gitSyncer == nil {
+			return false, "", nil, fmt.Errorf("git sync is not configured")
+		}
+		changed, commit, err := gitSyncer.Sync(ctx)
+		if err != nil {
+			return false, commit, nil, err
+		}
+		fresh, rErr := reloadDiskOnlyFn()
+		return changed, commit, fresh, rErr
+	}
+
+	reloadFn := func() (*parser.LoadedMocks, error) {
+		if gitSyncer != nil {
+			if _, _, err := gitSyncer.Sync(rootCtx); err != nil {
+				return nil, fmt.Errorf("git sync failed: %w", err)
+			}
+		}
+		return reloadDiskOnlyFn()
+	}
+
+	if gitSyncer != nil && *gitPoll > 0 {
+		gitSyncer.StartPolling(rootCtx, func(commit string, syncErr error) {
+			if syncErr != nil {
+				lg.Slog().Error("git poll sync failed (keeping previous snapshot)",
+					"component", "loader",
+					"error", syncErr.Error(),
+				)
+				ev := &domain.AuditEvent{
+					ID:        domain.NewID("aud"),
+					Type:      "audit",
+					Timestamp: time.Now().UTC(),
+					Action:    "git.sync_failed",
+					TargetID:  "git",
+					Actor:     "git-poll",
+					Summary:   fmt.Sprintf("Git poll sync failed: %v", syncErr),
+					Details:   map[string]any{"source": "poll", "error": syncErr.Error()},
+				}
+				ins.RecordAudit(ev)
+				lg.LogAudit(rootCtx, ev)
+				return
+			}
+			fresh, rErr := reloadDiskOnlyFn()
+			if rErr != nil {
+				lg.Slog().Error("git poll reload validation failed (keeping previous snapshot)",
+					"component", "loader",
+					"commit", commit,
+					"error", rErr.Error(),
+				)
+				ev := &domain.AuditEvent{
+					ID:        domain.NewID("aud"),
+					Type:      "audit",
+					Timestamp: time.Now().UTC(),
+					Action:    "git.sync_failed",
+					TargetID:  commit,
+					Actor:     "git-poll",
+					Summary:   fmt.Sprintf("Git poll reload failed: %v", rErr),
+					Details:   map[string]any{"source": "poll", "commit": commit, "error": rErr.Error()},
+				}
+				ins.RecordAudit(ev)
+				lg.LogAudit(rootCtx, ev)
+				return
+			}
+			lg.Slog().Info("synced mocks from git repository",
+				"component", "loader",
+				"commit", commit,
+				"default_routes", len(fresh.Defaults),
+				"scenarios_count", len(fresh.Scenarios),
+			)
+			ev := &domain.AuditEvent{
+				ID:        domain.NewID("aud"),
+				Type:      "audit",
+				Timestamp: time.Now().UTC(),
+				Action:    "git.synced",
+				TargetID:  commit,
+				Actor:     "git-poll",
+				Summary:   fmt.Sprintf("Synced Git commit %s (%d default routes, %d scenarios)", commit, len(fresh.Defaults), len(fresh.Scenarios)),
+				Details:   map[string]any{"source": "poll", "commit": commit, "default_routes": len(fresh.Defaults), "scenarios_count": len(fresh.Scenarios)},
+			}
+			ins.RecordAudit(ev)
+			lg.LogAudit(rootCtx, ev)
+		})
+	}
+
+	if *watchFiles && len(localMocksDirs) > 0 {
+		watcher.WatchDirs(rootCtx, localMocksDirs, watcher.Options{
 			Interval: 400 * time.Millisecond,
 			Debounce: 150 * time.Millisecond,
 		}, func(cs watcher.ChangeSet) {
 			changed := cs.Files()
-			fresh, err := reloadFn()
+			fresh, err := reloadDiskOnlyFn()
 			if err != nil {
 				lg.Slog().Error("hot-reload failed (keeping previous snapshot)",
 					"component", "loader",
@@ -625,11 +783,16 @@ func runServe(args []string) error {
 	dataAddr := fmt.Sprintf("%s:%d", *host, *port)
 	adminAddr := ""
 
+	mocksDirDisplay := strings.Join(localMocksDirs, string(os.PathListSeparator))
 	if *singlePort {
 		prefix := "/" + strings.Trim(*adminPrefix, "/")
 		apiPrefix := prefix + "/api"
-		adm := admin.New(rootCtx, apiPrefix, *mocksDir, st, chainEng, ins, lg, tel, reloadFn)
+		adm := admin.New(rootCtx, apiPrefix, mocksDirDisplay, st, chainEng, ins, lg, tel, reloadFn)
+		adm.SetMocksDirs(localMocksDirs)
 		adm.SetAdminToken(*adminToken)
+		if gitSyncer != nil {
+			adm.SetGitSync(gitSyncer, *gitWebhookSecret, gitSyncAndReloadFn)
+		}
 		uiHandler := ui.Handler(prefix, apiPrefix)
 
 		rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -650,8 +813,12 @@ func runServe(args []string) error {
 		})
 		adminAddr = dataAddr + prefix
 	} else {
-		adm := admin.New(rootCtx, "/_admin", *mocksDir, st, chainEng, ins, lg, tel, reloadFn)
+		adm := admin.New(rootCtx, "/_admin", mocksDirDisplay, st, chainEng, ins, lg, tel, reloadFn)
+		adm.SetMocksDirs(localMocksDirs)
 		adm.SetAdminToken(*adminToken)
+		if gitSyncer != nil {
+			adm.SetGitSync(gitSyncer, *gitWebhookSecret, gitSyncAndReloadFn)
+		}
 		uiHandler := ui.Handler("", "/_admin")
 		adminMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/_admin") {
@@ -673,7 +840,8 @@ func runServe(args []string) error {
 		"data_addr", dataAddr,
 		"admin_addr", adminAddr,
 		"single_port", *singlePort,
-		"mocks_dir", *mocksDir,
+		"mocks_dirs", localMocksDirs,
+		"git_sync_enabled", gitSyncer != nil,
 		"default_routes", len(loaded.Defaults),
 		"scenarios_count", len(loaded.Scenarios),
 		"admin_auth_enabled", strings.TrimSpace(*adminToken) != "",
@@ -739,6 +907,37 @@ func envStr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+type multiPathFlag []string
+
+func (m *multiPathFlag) String() string {
+	return strings.Join(*m, string(os.PathListSeparator))
+}
+
+func (m *multiPathFlag) Set(val string) error {
+	for _, part := range strings.Split(val, string(os.PathListSeparator)) {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			*m = append(*m, trimmed)
+		}
+	}
+	return nil
+}
+
+func resolveMocksDirs(flagVals multiPathFlag, envFallback string) []string {
+	if len(flagVals) > 0 {
+		return append([]string(nil), flagVals...)
+	}
+	if strings.TrimSpace(envFallback) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(envFallback, string(os.PathListSeparator)) {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func envInt(key string, def int) int {

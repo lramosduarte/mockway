@@ -234,6 +234,25 @@ function renderHeader() {
     sdb.classList.toggle('hidden', !s.state_db?.enabled);
     if (s.state_db?.path) sdb.title = `SQLite state DB: ${s.state_db.path}`;
   }
+  const gitBadge = $('#gitsync-badge');
+  const reloadBtn = $('#btn-reload');
+  if (gitBadge) {
+    const gs = s.git_sync;
+    const enabled = !!gs?.enabled;
+    gitBadge.classList.toggle('hidden', !enabled);
+    if (enabled) {
+      const ref = gs.ref || 'HEAD';
+      const sha = gs.commit ? `@${gs.commit.slice(0, 7)}` : '';
+      gitBadge.textContent = `Git: ${ref}${sha}`;
+      gitBadge.className = gs.last_error ? 'pill pill-warn' : 'pill pill-ok';
+      gitBadge.title = gs.last_error
+        ? `Git sync error: ${gs.last_error}`
+        : `Repo: ${gs.repo}${gs.sub_path ? ' (' + gs.sub_path + ')' : ''}${gs.last_synced_at ? ' · Synced: ' + gs.last_synced_at : ''}`;
+      if (reloadBtn) reloadBtn.textContent = 'Sync & Reload';
+    } else if (reloadBtn) {
+      reloadBtn.textContent = 'Reload .md';
+    }
+  }
   $('#btn-logout').classList.toggle('hidden', !s.auth_enabled);
   $('#tab-routes-count').textContent = state.routes.length;
   $('#tab-scenarios-count').textContent = state.scenarios.length;

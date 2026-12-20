@@ -21,6 +21,7 @@ import (
 
 	"github.com/lramosduarte/mockway/internal/chain"
 	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/gitsync"
 	"github.com/lramosduarte/mockway/internal/hurl"
 	"github.com/lramosduarte/mockway/internal/inspector"
 	"github.com/lramosduarte/mockway/internal/logging"
@@ -38,19 +39,38 @@ const (
 // ReloadFunc reloads mocks from disk and swaps the store snapshot.
 type ReloadFunc func() (*parser.LoadedMocks, error)
 
+// GitSyncFunc triggers a Git repository sync and reloads the store snapshot.
+type GitSyncFunc func(ctx context.Context) (changed bool, commit string, loaded *parser.LoadedMocks, err error)
+
 // API serves the Control Plane Admin API under a configurable prefix (e.g. "/_admin" or "/_mockway/api").
 type API struct {
-	prefix      string
-	mocksDir    string
-	adminToken  string
-	startedAt   time.Time
-	shutdownCtx context.Context
-	store       *store.Store
-	chain       *chain.Engine
-	ins         *inspector.Inspector
-	log         *logging.Logger
-	tel         *telemetry.Provider
-	reloadFn    ReloadFunc
+	prefix           string
+	mocksDir         string
+	mocksDirs        []string
+	adminToken       string
+	startedAt        time.Time
+	shutdownCtx      context.Context
+	store            *store.Store
+	chain            *chain.Engine
+	ins              *inspector.Inspector
+	log              *logging.Logger
+	tel              *telemetry.Provider
+	reloadFn         ReloadFunc
+	gitSync          *gitsync.Syncer
+	gitWebhookSecret string
+	gitSyncFn        GitSyncFunc
+}
+
+// SetMocksDirs records the full ordered list of mock directories exposed in /_admin/status.
+func (a *API) SetMocksDirs(dirs []string) {
+	a.mocksDirs = append([]string(nil), dirs...)
+}
+
+// SetGitSync wires optional Git repository sync metadata, manual sync trigger, and push webhook secret.
+func (a *API) SetGitSync(syncer *gitsync.Syncer, webhookSecret string, fn GitSyncFunc) {
+	a.gitSync = syncer
+	a.gitWebhookSecret = strings.TrimSpace(webhookSecret)
+	a.gitSyncFn = fn
 }
 
 // SetAdminToken configures an optional bearer/cookie token protecting all Admin API endpoints.
@@ -107,13 +127,16 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = "/"
 	}
 
-	// Auth login/logout endpoints are handled before enforcing the admin token gate.
+	// Auth login/logout and Git push webhook endpoints use their own authentication gates.
 	switch {
 	case path == "/auth/login" && r.Method == http.MethodPost:
 		a.handleAuthLogin(w, r)
 		return
 	case path == "/auth/logout" && r.Method == http.MethodPost:
 		a.handleAuthLogout(w, r)
+		return
+	case path == "/webhooks/git" && r.Method == http.MethodPost:
+		a.handleGitWebhook(w, r)
 		return
 	}
 
@@ -133,6 +156,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleRuntimeReset(w, r)
 	case path == "/reload" && r.Method == http.MethodPost:
 		a.handleReload(w, r)
+	case path == "/git/sync" && r.Method == http.MethodPost:
+		a.handleGitSync(w, r)
 	case path == "/export/openapi" && r.Method == http.MethodGet:
 		a.handleExportOpenAPI(w, r)
 	case path == "/export/hurl" && r.Method == http.MethodGet:
@@ -157,11 +182,18 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	stored, maxEv, activeChains := a.ins.Stats()
 	stateEnabled, statePath := a.store.StateDBInfo()
 
+	mocksDirs := a.mocksDirs
+	if len(mocksDirs) == 0 && a.mocksDir != "" {
+		mocksDirs = []string{a.mocksDir}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":        Version,
 		"uptime_seconds": int64(time.Since(a.startedAt).Seconds()),
 		"mocks_dir":      a.mocksDir,
+		"mocks_dirs":     mocksDirs,
 		"auth_enabled":   a.adminToken != "",
+		"git_sync":       a.gitSync.Status(),
 		"state_db": map[string]any{
 			"enabled": stateEnabled,
 			"path":    statePath,
@@ -274,6 +306,92 @@ func (a *API) handleReload(w http.ResponseWriter, r *http.Request) {
 		"default_routes": len(loaded.Defaults),
 		"scenarios":      names,
 		"warnings":       loaded.Result.Warnings,
+	})
+}
+
+func (a *API) handleGitSync(w http.ResponseWriter, r *http.Request) {
+	if a.gitSync == nil || a.gitSyncFn == nil {
+		writeError(w, http.StatusBadRequest, "git_sync_disabled", "git repository sync is not configured (--git-repo)", nil)
+		return
+	}
+	changed, commit, loaded, err := a.gitSyncFn(r.Context())
+	if err != nil {
+		if loaded != nil && loaded.Result.HasErrors() {
+			writeError(w, http.StatusBadRequest, "validation_error", "git sync validation failed; previous snapshot kept active", loaded.Result.Errors)
+			return
+		}
+		writeError(w, http.StatusBadGateway, "git_sync_failed", err.Error(), nil)
+		return
+	}
+	scNames := make([]string, 0)
+	defCount := 0
+	if loaded != nil {
+		defCount = len(loaded.Defaults)
+		for name := range loaded.Scenarios {
+			scNames = append(scNames, name)
+		}
+		sort.Strings(scNames)
+	}
+	a.audit(r, "git.synced", commit,
+		fmt.Sprintf("Synced Git repository (changed=%v, commit=%s, %d defaults, %d scenarios)", changed, commit, defCount, len(scNames)),
+		map[string]any{"changed": changed, "commit": commit, "default_routes": defCount, "scenarios": scNames})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"synced":         true,
+		"changed":        changed,
+		"commit":         commit,
+		"default_routes": defCount,
+		"scenarios":      scNames,
+		"git_sync":       a.gitSync.Status(),
+	})
+}
+
+func (a *API) handleGitWebhook(w http.ResponseWriter, r *http.Request) {
+	if a.gitSync == nil || a.gitSyncFn == nil || a.gitWebhookSecret == "" {
+		writeError(w, http.StatusNotFound, "not_found", "git push webhook is not enabled", nil)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 2*1024*1024)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+	authorized, matchesRef := gitsync.VerifyWebhook(r, body, a.gitWebhookSecret, a.gitSync.Status().Ref)
+	if !authorized {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid git webhook signature or token", nil)
+		return
+	}
+	if !matchesRef {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"synced":  false,
+			"ignored": true,
+			"reason":  "push ref does not match configured --git-ref",
+		})
+		return
+	}
+
+	changed, commit, loaded, err := a.gitSyncFn(r.Context())
+	if err != nil {
+		a.audit(r, "git.sync_failed", "webhook", fmt.Sprintf("Git webhook sync failed: %v", err), map[string]any{"error": err.Error()})
+		if loaded != nil && loaded.Result.HasErrors() {
+			writeError(w, http.StatusBadRequest, "validation_error", "git sync validation failed; previous snapshot kept active", loaded.Result.Errors)
+			return
+		}
+		writeError(w, http.StatusBadGateway, "git_sync_failed", err.Error(), nil)
+		return
+	}
+	defCount := 0
+	if loaded != nil {
+		defCount = len(loaded.Defaults)
+	}
+	a.audit(r, "git.synced", commit,
+		fmt.Sprintf("Git webhook sync completed (changed=%v, commit=%s)", changed, commit),
+		map[string]any{"source": "webhook", "changed": changed, "commit": commit, "default_routes": defCount})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"synced":         true,
+		"changed":        changed,
+		"commit":         commit,
+		"default_routes": defCount,
 	})
 }
 

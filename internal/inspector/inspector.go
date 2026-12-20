@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lramosduarte/mockway/internal/domain"
 )
@@ -47,14 +48,18 @@ type Inspector struct {
 	mu           sync.RWMutex
 	maxEvents    int
 	maxBodyBytes int
-	records      []storedRecord
+	ring         []storedRecord
+	ringHead     int
+	ringLen      int
 	trafficByID  map[string]*domain.TrafficEvent
 	chainsByID   map[string]*domain.ChainRun
 	subs         map[uint64]*subscriber
 	nextSubID    uint64
+	subCount     atomic.Int32
 
 	fileMu    sync.Mutex
 	jsonlFile *os.File
+	hasJSONL  atomic.Bool
 }
 
 // New creates a new Inspector. If jsonlPath is non-empty, events are also appended as JSONL.
@@ -68,7 +73,8 @@ func New(maxEvents, maxBodyBytes int, jsonlPath string) (*Inspector, error) {
 	ins := &Inspector{
 		maxEvents:    maxEvents,
 		maxBodyBytes: maxBodyBytes,
-		trafficByID:  map[string]*domain.TrafficEvent{},
+		ring:         make([]storedRecord, maxEvents),
+		trafficByID:  make(map[string]*domain.TrafficEvent, maxEvents),
 		chainsByID:   map[string]*domain.ChainRun{},
 		subs:         map[uint64]*subscriber{},
 	}
@@ -81,6 +87,7 @@ func New(maxEvents, maxBodyBytes int, jsonlPath string) (*Inspector, error) {
 			return nil, fmt.Errorf("open jsonl log file %q: %w", jsonlPath, err)
 		}
 		ins.jsonlFile = f
+		ins.hasJSONL.Store(true)
 	}
 	return ins, nil
 }
@@ -92,11 +99,13 @@ func (ins *Inspector) Close() error {
 		close(sub.ch)
 		delete(ins.subs, id)
 	}
+	ins.subCount.Store(0)
 	ins.mu.Unlock()
 
 	ins.fileMu.Lock()
 	defer ins.fileMu.Unlock()
 	if ins.jsonlFile != nil {
+		ins.hasJSONL.Store(false)
 		err := ins.jsonlFile.Close()
 		ins.jsonlFile = nil
 		return err
@@ -119,7 +128,7 @@ func (ins *Inspector) Stats() (stored, maxEvents, activeChains int) {
 			active++
 		}
 	}
-	return len(ins.records), ins.maxEvents, active
+	return ins.ringLen, ins.maxEvents, active
 }
 
 // RecordTraffic saves a TrafficEvent, writes JSONL if enabled, and broadcasts SSE.
@@ -128,14 +137,26 @@ func (ins *Inspector) RecordTraffic(ev *domain.TrafficEvent) {
 		return
 	}
 	stored := *ev
-	snapshot := *ev
+	needJSONL := ins.hasJSONL.Load()
+	needSSE := ins.subCount.Load() > 0
+
+	var snapshot *domain.TrafficEvent
+	if needJSONL || needSSE {
+		cp := *ev
+		snapshot = &cp
+	}
+
 	ins.mu.Lock()
 	ins.appendRecordLocked(storedRecord{kind: "traffic", traffic: &stored})
 	ins.trafficByID[stored.ID] = &stored
 	ins.mu.Unlock()
 
-	ins.writeJSONL(&snapshot)
-	ins.broadcast("traffic", "traffic", &snapshot)
+	if needJSONL {
+		ins.writeJSONL(snapshot)
+	}
+	if needSSE {
+		ins.broadcast("traffic", "traffic", snapshot)
+	}
 }
 
 // RecordAudit saves an AuditEvent, writes JSONL if enabled, and broadcasts SSE.
@@ -148,8 +169,12 @@ func (ins *Inspector) RecordAudit(ev *domain.AuditEvent) {
 	ins.appendRecordLocked(storedRecord{kind: "audit", audit: &cp})
 	ins.mu.Unlock()
 
-	ins.writeJSONL(&cp)
-	ins.broadcast("audit", "audit", &cp)
+	if ins.hasJSONL.Load() {
+		ins.writeJSONL(&cp)
+	}
+	if ins.subCount.Load() > 0 {
+		ins.broadcast("audit", "audit", &cp)
+	}
 }
 
 // UpsertChainRun stores or updates a ChainRun and emits SSE ("chain.step" or "chain.run").
@@ -223,8 +248,8 @@ func (ins *Inspector) ListEvents(f EventFilter) ([]any, int) {
 	}
 
 	var matched []any
-	for i := len(ins.records) - 1; i >= 0; i-- {
-		rec := ins.records[i]
+	for i := ins.ringLen - 1; i >= 0; i-- {
+		rec := ins.ring[(ins.ringHead+i)%ins.maxEvents]
 		if f.Type != "" && rec.kind != f.Type {
 			continue
 		}
@@ -262,8 +287,12 @@ func (ins *Inspector) ListEvents(f EventFilter) ([]any, int) {
 func (ins *Inspector) Clear() {
 	ins.mu.Lock()
 	defer ins.mu.Unlock()
-	ins.records = nil
-	ins.trafficByID = map[string]*domain.TrafficEvent{}
+	for i := range ins.ring {
+		ins.ring[i] = storedRecord{}
+	}
+	ins.ringHead = 0
+	ins.ringLen = 0
+	ins.trafficByID = make(map[string]*domain.TrafficEvent, ins.maxEvents)
 }
 
 // Subscribe registers an SSE listener for the requested event categories (empty = all).
@@ -288,6 +317,7 @@ func (ins *Inspector) Subscribe(types []string) (<-chan SSEMessage, func()) {
 	ins.nextSubID++
 	id := ins.nextSubID
 	ins.subs[id] = sub
+	ins.subCount.Store(int32(len(ins.subs)))
 	ins.mu.Unlock()
 
 	unsub := func() {
@@ -295,6 +325,7 @@ func (ins *Inspector) Subscribe(types []string) (<-chan SSEMessage, func()) {
 		if s, ok := ins.subs[id]; ok {
 			delete(ins.subs, id)
 			close(s.ch)
+			ins.subCount.Store(int32(len(ins.subs)))
 		}
 		ins.mu.Unlock()
 	}
@@ -302,17 +333,24 @@ func (ins *Inspector) Subscribe(types []string) (<-chan SSEMessage, func()) {
 }
 
 func (ins *Inspector) appendRecordLocked(rec storedRecord) {
-	ins.records = append(ins.records, rec)
-	if len(ins.records) > ins.maxEvents {
-		evicted := ins.records[0]
-		ins.records = ins.records[1:]
-		if evicted.kind == "traffic" && evicted.traffic != nil {
-			delete(ins.trafficByID, evicted.traffic.ID)
-		}
+	if ins.ringLen < ins.maxEvents {
+		idx := (ins.ringHead + ins.ringLen) % ins.maxEvents
+		ins.ring[idx] = rec
+		ins.ringLen++
+		return
 	}
+	evicted := ins.ring[ins.ringHead]
+	if evicted.kind == "traffic" && evicted.traffic != nil {
+		delete(ins.trafficByID, evicted.traffic.ID)
+	}
+	ins.ring[ins.ringHead] = rec
+	ins.ringHead = (ins.ringHead + 1) % ins.maxEvents
 }
 
 func (ins *Inspector) broadcast(category, eventName string, payload any) {
+	if ins.subCount.Load() == 0 {
+		return
+	}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return
@@ -342,6 +380,9 @@ func (ins *Inspector) broadcast(category, eventName string, payload any) {
 }
 
 func (ins *Inspector) writeJSONL(v any) {
+	if !ins.hasJSONL.Load() {
+		return
+	}
 	ins.fileMu.Lock()
 	defer ins.fileMu.Unlock()
 	if ins.jsonlFile == nil {

@@ -393,6 +393,139 @@ func (s *Store) Resolve(req *matcher.RequestData, headerScenario string) (Resolv
 // a matched runtime route's RemainingTimes counter. If consumeCheck returns false, the route
 // is still returned as matched without consuming a hit.
 func (s *Store) ResolveWithCheck(req *matcher.RequestData, headerScenario string, consumeCheck func(*domain.Route) bool) (ResolveResult, error) {
+	// Fast read-only path under RLock: scales linearly across CPU cores whenever
+	// no runtime routes need TTL eviction or `times` counter mutation.
+	if res, handled, err := s.resolveFastReadOnly(req, headerScenario); handled {
+		return res, err
+	}
+	return s.resolveWriteLocked(req, headerScenario, consumeCheck)
+}
+
+func (s *Store) resolveFastReadOnly(req *matcher.RequestData, headerScenario string) (ResolveResult, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var suppressed map[string]bool
+
+	// Check runtime routes: if any has expired TTL, fall back to write-lock eviction path.
+	if len(s.runtimeRoutes) > 0 {
+		now := s.now()
+		var bestRT matcher.MatchResult
+		foundRT := false
+		for _, r := range s.runtimeRoutes {
+			if r.ExpiresAt != nil && !now.Before(*r.ExpiresAt) {
+				return ResolveResult{}, false, nil
+			}
+			if r.Mode == domain.ModeOff {
+				if suppressed == nil {
+					suppressed = make(map[string]bool, 4)
+				}
+				suppressed[r.ID] = true
+				continue
+			}
+			res, ok := matcher.MatchRoute(r, req, true)
+			if !ok {
+				continue
+			}
+			if !foundRT || res.Score.BetterThan(bestRT.Score) {
+				bestRT = res
+				foundRT = true
+			}
+		}
+
+		// Validate scenario header before returning (preserves error precedence).
+		scenarioName, err := s.resolveScenarioNameLocked(headerScenario)
+		if err != nil {
+			return ResolveResult{}, true, err
+		}
+
+		if foundRT {
+			// If this runtime route tracks `times`, fall back to write-lock path to decrement safely.
+			if bestRT.Route.Times > 0 {
+				return ResolveResult{}, false, nil
+			}
+			layer := domain.LayerRuntime
+			if s.existsBelowRuntimeLocked(bestRT.Route.ID, scenarioName) {
+				layer = domain.LayerOverridden
+			}
+			return ResolveResult{
+				Matched: true,
+				Route:   bestRT.Route,
+				Params:  bestRT.Params,
+				Layer:   layer,
+			}, true, nil
+		}
+
+		// Layer 2 / 3: Scenario
+		if scenarioName != "" {
+			if sc := s.findScenarioLocked(scenarioName); sc != nil {
+				if win, ok := matchBestSlice(sc.Routes, req, false, &suppressed); ok {
+					return ResolveResult{
+						Matched:  true,
+						Route:    win.Route,
+						Params:   win.Params,
+						Layer:    domain.LayerScenario,
+						Scenario: scenarioName,
+					}, true, nil
+				}
+			}
+		}
+
+		// Layer 4: Default
+		if win, ok := matchBestSlice(s.defaults, req, false, &suppressed); ok {
+			return ResolveResult{
+				Matched: true,
+				Route:   win.Route,
+				Params:  win.Params,
+				Layer:   domain.LayerDefault,
+			}, true, nil
+		}
+		return ResolveResult{Matched: false, Layer: domain.LayerNone}, true, nil
+	}
+
+	// Zero runtime routes (most common hot path): check Scenario then Default directly.
+	scenarioName, err := s.resolveScenarioNameLocked(headerScenario)
+	if err != nil {
+		return ResolveResult{}, true, err
+	}
+	if scenarioName != "" {
+		if sc := s.findScenarioLocked(scenarioName); sc != nil {
+			if win, ok := matchBestSlice(sc.Routes, req, false, &suppressed); ok {
+				return ResolveResult{
+					Matched:  true,
+					Route:    win.Route,
+					Params:   win.Params,
+					Layer:    domain.LayerScenario,
+					Scenario: scenarioName,
+				}, true, nil
+			}
+		}
+	}
+	if win, ok := matchBestSlice(s.defaults, req, false, &suppressed); ok {
+		return ResolveResult{
+			Matched: true,
+			Route:   win.Route,
+			Params:  win.Params,
+			Layer:   domain.LayerDefault,
+		}, true, nil
+	}
+	return ResolveResult{Matched: false, Layer: domain.LayerNone}, true, nil
+}
+
+func (s *Store) resolveScenarioNameLocked(headerScenario string) (string, error) {
+	if headerScenario != "" {
+		if strings.EqualFold(headerScenario, "default") {
+			return "", nil
+		}
+		if s.findScenarioLocked(headerScenario) == nil {
+			return "", fmt.Errorf("%w: %s", ErrScenarioNotFound, headerScenario)
+		}
+		return headerScenario, nil
+	}
+	return s.activeScenario, nil
+}
+
+func (s *Store) resolveWriteLocked(req *matcher.RequestData, headerScenario string, consumeCheck func(*domain.Route) bool) (ResolveResult, error) {
 	var (
 		pendingAudit  []domain.AuditEvent
 		expiredRefs   []RouteRevRef
@@ -414,12 +547,14 @@ func (s *Store) ResolveWithCheck(req *matcher.RequestData, headerScenario string
 				return b.UpdateRuntimeRouteTimes(ctx, id, rem, rev)
 			})
 		}
-		s.mu.RLock()
-		fn := s.onAudit
-		s.mu.RUnlock()
-		if fn != nil {
-			for _, ev := range pendingAudit {
-				fn(ev)
+		if len(pendingAudit) > 0 {
+			s.mu.RLock()
+			fn := s.onAudit
+			s.mu.RUnlock()
+			if fn != nil {
+				for _, ev := range pendingAudit {
+					fn(ev)
+				}
 			}
 		}
 	}()
@@ -449,36 +584,38 @@ func (s *Store) ResolveWithCheck(req *matcher.RequestData, headerScenario string
 	}
 
 	// Validate per-request scenario header if provided.
-	scenarioName := ""
-	if headerScenario != "" {
-		if strings.EqualFold(headerScenario, "default") {
-			scenarioName = "" // explicitly skip global scenario
-		} else {
-			if s.findScenarioLocked(headerScenario) == nil {
-				return ResolveResult{}, fmt.Errorf("%w: %s", ErrScenarioNotFound, headerScenario)
-			}
-			scenarioName = headerScenario
-		}
-	} else {
-		scenarioName = s.activeScenario
+	scenarioName, err := s.resolveScenarioNameLocked(headerScenario)
+	if err != nil {
+		return ResolveResult{}, err
 	}
 
-	suppressed := map[string]bool{}
+	var suppressed map[string]bool
 
 	// Layer 1: Runtime
-	rtList := make([]*domain.Route, 0, len(s.runtimeRoutes))
+	var bestRT matcher.MatchResult
+	foundRT := false
 	for _, r := range s.runtimeRoutes {
 		if r.Mode == domain.ModeOff {
+			if suppressed == nil {
+				suppressed = make(map[string]bool, 4)
+			}
 			suppressed[r.ID] = true
 			continue
 		}
-		rtList = append(rtList, r)
+		res, ok := matcher.MatchRoute(r, req, true)
+		if !ok {
+			continue
+		}
+		if !foundRT || res.Score.BetterThan(bestRT.Score) {
+			bestRT = res
+			foundRT = true
+		}
 	}
-	if win, ok := matchBest(rtList, req, true, nil); ok {
-		chosen := domain.CloneRoute(win.Route)
+	if foundRT {
+		chosen := domain.CloneRoute(bestRT.Route)
 		shouldConsume := consumeCheck == nil || consumeCheck(chosen)
 		if shouldConsume {
-			if orig := s.runtimeRoutes[win.Route.ID]; orig != nil && orig.Times > 0 {
+			if orig := s.runtimeRoutes[bestRT.Route.ID]; orig != nil && orig.Times > 0 {
 				orig.RemainingTimes--
 				chosen.RemainingTimes = orig.RemainingTimes
 				timesUpdateID = orig.ID
@@ -508,30 +645,18 @@ func (s *Store) ResolveWithCheck(req *matcher.RequestData, headerScenario string
 		return ResolveResult{
 			Matched: true,
 			Route:   chosen,
-			Params:  win.Params,
+			Params:  bestRT.Params,
 			Layer:   layer,
 		}, nil
 	}
 
 	// Layer 2 / 3: Scenario (per-request header or global active)
 	if scenarioName != "" {
-		sc := s.findScenarioLocked(scenarioName)
-		if sc != nil {
-			scCandidates := make([]*domain.Route, 0, len(sc.Routes))
-			for _, r := range sc.Routes {
-				if suppressed[r.ID] {
-					continue
-				}
-				if r.Mode == domain.ModeOff {
-					suppressed[r.ID] = true
-					continue
-				}
-				scCandidates = append(scCandidates, r)
-			}
-			if win, ok := matchBest(scCandidates, req, false, nil); ok {
+		if sc := s.findScenarioLocked(scenarioName); sc != nil {
+			if win, ok := matchBestSlice(sc.Routes, req, false, &suppressed); ok {
 				return ResolveResult{
 					Matched:  true,
-					Route:    domain.CloneRoute(win.Route),
+					Route:    win.Route,
 					Params:   win.Params,
 					Layer:    domain.LayerScenario,
 					Scenario: scenarioName,
@@ -541,17 +666,10 @@ func (s *Store) ResolveWithCheck(req *matcher.RequestData, headerScenario string
 	}
 
 	// Layer 4: Default
-	defCandidates := make([]*domain.Route, 0, len(s.defaults))
-	for _, r := range s.defaults {
-		if suppressed[r.ID] || r.Mode == domain.ModeOff {
-			continue
-		}
-		defCandidates = append(defCandidates, r)
-	}
-	if win, ok := matchBest(defCandidates, req, false, nil); ok {
+	if win, ok := matchBestSlice(s.defaults, req, false, &suppressed); ok {
 		return ResolveResult{
 			Matched: true,
-			Route:   domain.CloneRoute(win.Route),
+			Route:   win.Route,
 			Params:  win.Params,
 			Layer:   domain.LayerDefault,
 		}, nil
@@ -560,11 +678,18 @@ func (s *Store) ResolveWithCheck(req *matcher.RequestData, headerScenario string
 	return ResolveResult{Matched: false, Layer: domain.LayerNone}, nil
 }
 
-func matchBest(routes []*domain.Route, req *matcher.RequestData, isRuntime bool, suppressed map[string]bool) (matcher.MatchResult, bool) {
+func matchBestSlice(routes []*domain.Route, req *matcher.RequestData, isRuntime bool, suppressed *map[string]bool) (matcher.MatchResult, bool) {
 	var best matcher.MatchResult
 	found := false
 	for _, r := range routes {
-		if suppressed != nil && suppressed[r.ID] {
+		if *suppressed != nil && (*suppressed)[r.ID] {
+			continue
+		}
+		if r.Mode == domain.ModeOff {
+			if *suppressed == nil {
+				*suppressed = make(map[string]bool, 4)
+			}
+			(*suppressed)[r.ID] = true
 			continue
 		}
 		res, ok := matcher.MatchRoute(r, req, isRuntime)

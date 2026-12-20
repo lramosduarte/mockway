@@ -32,6 +32,13 @@ mocks/
 - Files or directories starting with `.` or `_` are ignored by the loader (except `_config.yaml` at the root).
 - When `id` is omitted in frontmatter, it defaults to the relative path inside its root (`default/` or `scenarios/<name>/`) without the `.md` extension (e.g., `payments/create`).
 
+### Multi-Directory Overlays & Git Source Composition
+- `--mocks` may be supplied multiple times (or as a path-list string in `MOCKWAY_MOCKS_DIR`), and may be combined with `--git-repo` (which acts as the lowest-precedence base directory before local `--mocks` overlays).
+- Directories are merged left-to-right:
+  - Duplicate `id`s **within the same directory** remain a validation error.
+  - A route in a **later directory** sharing the same `id` overrides the earlier directory's definition (both in `default/` and inside matching `scenarios/<name>/`).
+  - `_config.yaml` is merged incrementally (`auth_presets` merged by key; non-empty scalar fields from later directories take precedence).
+
 ---
 
 ## 2. Layered Resolution (Precedence Order)

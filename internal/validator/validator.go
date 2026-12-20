@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -19,6 +21,29 @@ import (
 	"github.com/lramosduarte/mockway/internal/domain"
 	"github.com/lramosduarte/mockway/internal/matcher"
 )
+
+const maxValidatorRegexCache = 4096
+
+var (
+	validatorRegexCache     sync.Map // string -> *regexp.Regexp
+	validatorRegexCacheSize atomic.Int64
+)
+
+func compileValidatorRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := validatorRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if validatorRegexCacheSize.Load() < maxValidatorRegexCache {
+		if _, loaded := validatorRegexCache.LoadOrStore(pattern, re); !loaded {
+			validatorRegexCacheSize.Add(1)
+		}
+	}
+	return re, nil
+}
 
 // ValidateRequest evaluates an incoming HTTP request against a route's ## Request contract.
 // Returns nil when spec is nil or validation mode is "off".
@@ -33,32 +58,38 @@ func ValidateRequest(spec *domain.RequestSpec, headers, query map[string]string,
 
 	var violations []domain.ValidationViolation
 
-	// Normalize headers map for case-insensitive lookup.
-	lowerHeaders := make(map[string]string, len(headers))
-	for k, v := range headers {
-		lowerHeaders[strings.ToLower(k)] = v
-	}
-
-	// 1. Validate headers (case-insensitive)
-	for _, field := range sortedRuleKeys(spec.Headers) {
-		rule := spec.Headers[field]
-		val, exists := lowerHeaders[strings.ToLower(field)]
-		violations = append(violations, validateStringParam("headers", field, val, exists, rule)...)
+	// 1. Validate headers (case-insensitive; avoid copying map when keys are already lowercase)
+	if len(spec.Headers) > 0 {
+		lowerHeaders := ensureLowerHeaders(headers)
+		startIdx := len(violations)
+		for field, rule := range spec.Headers {
+			key := field
+			if !isASCIIAllLower(field) {
+				key = strings.ToLower(field)
+			}
+			val, exists := lowerHeaders[key]
+			violations = append(violations, validateStringParam("headers", field, val, exists, rule)...)
+		}
+		sortViolationsRange(violations, startIdx)
 	}
 
 	// 2. Validate query params (case-sensitive)
-	for _, field := range sortedRuleKeys(spec.Query) {
-		rule := spec.Query[field]
-		val, exists := query[field]
-		violations = append(violations, validateStringParam("query", field, val, exists, rule)...)
+	if len(spec.Query) > 0 {
+		startIdx := len(violations)
+		for field, rule := range spec.Query {
+			val, exists := query[field]
+			violations = append(violations, validateStringParam("query", field, val, exists, rule)...)
+		}
+		sortViolationsRange(violations, startIdx)
 	}
 
 	// 3. Validate JSON body fields (dot-notation supported)
 	if len(spec.Body) > 0 {
+		startIdx := len(violations)
 		trimmed := bytes.TrimSpace(bodyBytes)
 		if len(trimmed) == 0 {
-			for _, field := range sortedRuleKeys(spec.Body) {
-				if spec.Body[field].Required {
+			for field, rule := range spec.Body {
+				if rule.Required {
 					violations = append(violations, domain.ValidationViolation{
 						In:      "body",
 						Field:   field,
@@ -86,13 +117,13 @@ func ValidateRequest(spec *domain.RequestSpec, headers, query map[string]string,
 					Message: "request body must be a JSON object",
 				})
 			} else {
-				for _, field := range sortedRuleKeys(spec.Body) {
-					rule := spec.Body[field]
+				for field, rule := range spec.Body {
 					val, found := matcher.LookupJSONPath(rootMap, field)
 					violations = append(violations, validateBodyValue(field, val, found, rule)...)
 				}
 			}
 		}
+		sortViolationsRange(violations, startIdx)
 	}
 
 	return &domain.RequestValidationResult{
@@ -100,6 +131,46 @@ func ValidateRequest(spec *domain.RequestSpec, headers, query map[string]string,
 		Valid:      len(violations) == 0,
 		Violations: violations,
 	}
+}
+
+func isASCIIAllLower(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func ensureLowerHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return headers
+	}
+	allLower := true
+	for k := range headers {
+		if !isASCIIAllLower(k) {
+			allLower = false
+			break
+		}
+	}
+	if allLower {
+		return headers
+	}
+	out := make(map[string]string, len(headers))
+	for k, v := range headers {
+		out[strings.ToLower(k)] = v
+	}
+	return out
+}
+
+func sortViolationsRange(violations []domain.ValidationViolation, start int) {
+	if len(violations)-start <= 1 {
+		return
+	}
+	sub := violations[start:]
+	sort.SliceStable(sub, func(i, j int) bool {
+		return sub[i].Field < sub[j].Field
+	})
 }
 
 func validateStringParam(in, field, raw string, exists bool, rule domain.FieldRule) []domain.ValidationViolation {
@@ -283,7 +354,7 @@ func validateConstraints(in, field string, val any, rule domain.FieldRule) []dom
 			})
 		}
 		if rule.Pattern != "" {
-			if re, err := regexp.Compile(rule.Pattern); err == nil && !re.MatchString(s) {
+			if re, err := compileValidatorRegex(rule.Pattern); err == nil && !re.MatchString(s) {
 				out = append(out, domain.ValidationViolation{
 					In:      in,
 					Field:   field,
@@ -412,6 +483,14 @@ func asFloat64(val any) (float64, bool) {
 }
 
 func inEnum(val any, allowed []any) bool {
+	if vs, ok := val.(string); ok {
+		for _, item := range allowed {
+			if is, ok := item.(string); ok && vs == is {
+				return true
+			}
+		}
+		return false
+	}
 	vf, valIsNum := asFloat64(val)
 	for _, item := range allowed {
 		if valIsNum {
@@ -469,13 +548,4 @@ func matchesFormat(s, format string) bool {
 	default:
 		return true
 	}
-}
-
-func sortedRuleKeys(m map[string]domain.FieldRule) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

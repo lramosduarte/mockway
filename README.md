@@ -73,7 +73,7 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 
 ## Key Features
 
-- **Git-versioned defaults + runtime overrides**: keep baseline `.md` mocks in `mocks/default/`, override or add routes at runtime via UI/API without restarting, and optionally persist runtime state across restarts with `--state-db` (pure-Go SQLite).
+- **Layered multi-directory `--mocks` & Git Repository Sync**: compose shared platform mocks with squad-specific overlays (`--mocks /platform --mocks /squad`) or sync directly from a **public or private Git repository** (`--git-repo` via HTTPS PAT/Deploy Token or SSH Deploy Key, with polling `--git-poll` and GitHub/GitLab push webhooks) inside the distroless static image — plus runtime UI/API overrides and optional `--state-db` (pure-Go SQLite).
 - **Scenarios (`scenarios/`)**: switch full behavioral presets globally, scope per request with `X-Mock-Scenario: <name>`, or upload `.md`/`.zip` scenarios directly in the Web UI.
 - **Request contract validation (`## Request`)**: validate headers, query params, and dot-notation JSON bodies (`type`, `required`, `nullable`, `min`/`max`, `min_length`/`max_length`, `enum`, `pattern`, `format`, `min_items`/`max_items`) in `warn`, `strict`, or `off` mode.
 - **OpenAPI 3.x, Redoc & Hurl import/export**: scaffold Markdown mocks from OpenAPI 3.0/3.1, Redoc HTML, or single-file Hurl chains (`mockway import openapi|redoc|hurl`), and export back to OpenAPI 3.1 or `.hurl`.
@@ -96,7 +96,7 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 | Document | Contents |
 | --- | --- |
 | [`specs/README.md`](./specs/README.md) | Normative specifications (`01-architecture` through `06-web-ui`) + WIP planned features (`07-planned-features.md`) |
-| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.3.0`) |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.4.0`) |
 | [`AGENTS.md`](./AGENTS.md) | Architecture invariants and contribution guidelines |
 
 ## License

@@ -4,6 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/lramosduarte/mockway/internal/chain"
 	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/gitsync"
 	"github.com/lramosduarte/mockway/internal/inspector"
 	"github.com/lramosduarte/mockway/internal/parser"
 	"github.com/lramosduarte/mockway/internal/store"
@@ -336,5 +340,109 @@ func TestPreviewRouteMarkdownEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(res.Markdown, "## Request") || !strings.Contains(res.Markdown, "## Response") || len(res.Errors) != 0 {
 		t.Fatalf("unexpected preview result: errors=%+v md=\n%s", res.Errors, res.Markdown)
+	}
+}
+
+func TestGitSyncAndWebhookEndpoints(t *testing.T) {
+	adm, _, _, cleanup := newTestAPI(t, "admin-secret", nil, nil)
+	defer cleanup()
+
+	// 1. Before Git sync is configured, /git/sync returns 400 and /webhooks/git returns 404 (even without admin token)
+	req := httptest.NewRequest(http.MethodPost, "/_admin/git/sync", nil)
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	rec := httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unconfigured /git/sync: got %d, want 400", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/webhooks/git", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unconfigured /webhooks/git: got %d, want 404", rec.Code)
+	}
+
+	// 2. Wire a Syncer + webhook secret + sync callback + multi mocks dirs
+	syncer, err := gitsync.New(gitsync.Config{
+		RepoURL:  "https://github.com/org/platform-mocks.git",
+		Ref:      "main",
+		CacheDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("gitsync.New: %v", err)
+	}
+	defer func() { _ = syncer.Close() }()
+
+	syncCalls := 0
+	adm.SetMocksDirs([]string{"/mocks/platform", "/mocks/squad"})
+	adm.SetGitSync(syncer, "wh-secret-123", func(ctx context.Context) (bool, string, *parser.LoadedMocks, error) {
+		syncCalls++
+		return true, "abc123456789", &parser.LoadedMocks{
+			Defaults:  []*domain.Route{{ID: "r1"}},
+			Scenarios: map[string]*domain.Scenario{"sc1": {Name: "sc1"}},
+		}, nil
+	})
+
+	// 3. GET /_admin/status reports mocks_dirs and git_sync
+	req = httptest.NewRequest(http.MethodGet, "/_admin/status", nil)
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d, want 200", rec.Code)
+	}
+	var stPayload struct {
+		MocksDirs []string       `json:"mocks_dirs"`
+		GitSync   gitsync.Status `json:"git_sync"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stPayload); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if len(stPayload.MocksDirs) != 2 || !stPayload.GitSync.Enabled || stPayload.GitSync.Ref != "main" {
+		t.Fatalf("unexpected status payload: %+v", stPayload)
+	}
+
+	// 4. POST /_admin/git/sync triggers sync
+	req = httptest.NewRequest(http.MethodPost, "/_admin/git/sync", nil)
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || syncCalls != 1 {
+		t.Fatalf("manual git sync failed: status=%d calls=%d body=%s", rec.Code, syncCalls, rec.Body.String())
+	}
+
+	// 5. POST /_admin/webhooks/git does NOT require --admin-token, but enforces HMAC signature
+	rec = httptest.NewRecorder()
+	whBad := httptest.NewRequest(http.MethodPost, "/_admin/webhooks/git", strings.NewReader(`{"ref":"refs/heads/main"}`))
+	whBad.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
+	adm.ServeHTTP(rec, whBad)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad webhook signature: got %d, want 401", rec.Code)
+	}
+
+	sign := func(payload string) string {
+		mac := hmac.New(sha256.New, []byte("wh-secret-123"))
+		_, _ = mac.Write([]byte(payload))
+		return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+
+	// 6. Valid HMAC for a different branch -> 200 ignored, does not increment syncCalls
+	otherBranch := `{"ref":"refs/heads/feature/x"}`
+	whIgnore := httptest.NewRequest(http.MethodPost, "/_admin/webhooks/git", strings.NewReader(otherBranch))
+	whIgnore.Header.Set("X-Hub-Signature-256", sign(otherBranch))
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, whIgnore)
+	if rec.Code != http.StatusOK || syncCalls != 1 || !strings.Contains(rec.Body.String(), `"ignored":true`) {
+		t.Fatalf("branch-ignored webhook failed: status=%d calls=%d body=%s", rec.Code, syncCalls, rec.Body.String())
+	}
+
+	// 7. Valid HMAC for refs/heads/main -> 200 synced, increments syncCalls
+	mainPush := `{"ref":"refs/heads/main"}`
+	whOK := httptest.NewRequest(http.MethodPost, "/_admin/webhooks/git", strings.NewReader(mainPush))
+	whOK.Header.Set("X-Hub-Signature-256", sign(mainPush))
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, whOK)
+	if rec.Code != http.StatusOK || syncCalls != 2 || !strings.Contains(rec.Body.String(), `"synced":true`) {
+		t.Fatalf("valid webhook failed: status=%d calls=%d body=%s", rec.Code, syncCalls, rec.Body.String())
 	}
 }

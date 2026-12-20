@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -18,9 +19,13 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/lramosduarte/mockway/internal/admin"
+	"github.com/lramosduarte/mockway/internal/chain"
 	"github.com/lramosduarte/mockway/internal/domain"
+	"github.com/lramosduarte/mockway/internal/gitsync"
 	"github.com/lramosduarte/mockway/internal/hurl"
 	"github.com/lramosduarte/mockway/internal/inspector"
 	"github.com/lramosduarte/mockway/internal/logging"
@@ -539,5 +544,215 @@ status: 504
 	_ = cResp.Body.Close()
 	if cResp.StatusCode != 409 {
 		t.Fatalf("expected 409 conflict for disk scenario collision, got %d", cResp.StatusCode)
+	}
+}
+
+func TestPhase3_MultiMocksOverlayAndGitSync(t *testing.T) {
+	// 1. Create a local Git repository with two base routes
+	repoDir := t.TempDir()
+	repo, err := gogit.PlainInit(repoDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+
+	writeRepoFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wt.Add(rel); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeRepoFile("mocks/default/shared.md", `---
+id: shared-health
+match:
+  method: GET
+  path: /v1/health
+---
+
+## Response
+`+"```yaml"+`
+status: 200
+`+"```"+`
+`+"```json"+`
+{"source":"git-v1"}
+`+"```"+`
+`)
+	writeRepoFile("mocks/default/override-me.md", `---
+id: squad-route
+match:
+  method: GET
+  path: /v1/squad
+---
+
+## Response
+`+"```yaml"+`
+status: 200
+`+"```"+`
+`+"```json"+`
+{"source":"git-base"}
+`+"```"+`
+`)
+
+	sig := &object.Signature{Name: "Test", Email: "test@example.com", When: time.Now()}
+	if _, err := wt.Commit("initial mocks", &gogit.CommitOptions{Author: sig}); err != nil {
+		t.Fatalf("Commit 1: %v", err)
+	}
+
+	// 2. Create local squad overlay directory overriding squad-route
+	overlayDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(overlayDir, "default"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlayDir, "default", "squad.md"), []byte(`---
+id: squad-route
+match:
+  method: GET
+  path: /v1/squad
+---
+
+## Response
+`+"```yaml"+`
+status: 200
+`+"```"+`
+`+"```json"+`
+{"source":"local-overlay"}
+`+"```"+`
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Boot Syncer + Store + DataPlane + Admin API
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	syncer, err := gitsync.New(gitsync.Config{
+		RepoURL:  repoDir,
+		SubPath:  "mocks",
+		CacheDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("gitsync.New: %v", err)
+	}
+	defer func() { _ = syncer.Close() }()
+
+	if _, _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	loadAll := func() (*parser.LoadedMocks, error) {
+		return parser.LoadDirectories([]string{syncer.MocksDir(), overlayDir})
+	}
+	loaded, err := loadAll()
+	if err != nil || loaded.Result.HasErrors() {
+		t.Fatalf("LoadDirectories: err=%v errs=%+v", err, loaded.Result.Errors)
+	}
+
+	tel, _ := telemetry.Init(ctx, loaded.Config.Telemetry)
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+	ins, _ := inspector.New(100, 10240, "")
+	defer func() { _ = ins.Close() }()
+	lg := logging.New(loaded.Config.Logging, true, io.Discard)
+	st := store.New(loaded.Config, loaded.Defaults, loaded.Scenarios)
+	ch := chain.New(ctx, 10, tel, lg, ins, st.Config)
+	defer ch.Wait(2 * time.Second)
+
+	reloadDisk := func() (*parser.LoadedMocks, error) {
+		fresh, err := loadAll()
+		if err != nil {
+			return fresh, err
+		}
+		st.SwapDiskSnapshot(fresh.Config, fresh.Defaults, fresh.Scenarios)
+		return fresh, nil
+	}
+
+	adm := admin.New(ctx, "/_admin", overlayDir, st, ch, ins, lg, tel, reloadDisk)
+	adm.SetMocksDirs([]string{overlayDir})
+	adm.SetGitSync(syncer, "", func(c context.Context) (bool, string, *parser.LoadedMocks, error) {
+		changed, commit, err := syncer.Sync(c)
+		if err != nil {
+			return false, commit, nil, err
+		}
+		fresh, rErr := reloadDisk()
+		return changed, commit, fresh, rErr
+	})
+
+	dp := server.NewDataPlane(st, ch, ins, lg, tel)
+	dpSrv := httptest.NewServer(dp)
+	defer dpSrv.Close()
+	admSrv := httptest.NewServer(adm)
+	defer admSrv.Close()
+
+	getBody := func(url string) string {
+		t.Helper()
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return string(b)
+	}
+
+	// Verify initial layered result: Git base + local overlay
+	if got := getBody(dpSrv.URL + "/v1/health"); !strings.Contains(got, `"git-v1"`) {
+		t.Fatalf("expected git-v1, got %s", got)
+	}
+	if got := getBody(dpSrv.URL + "/v1/squad"); !strings.Contains(got, `"local-overlay"`) {
+		t.Fatalf("expected local-overlay to override git-base, got %s", got)
+	}
+
+	// Add a runtime route to ensure Git sync preserves runtime overrides
+	rtResp, err := http.Post(admSrv.URL+"/_admin/routes", "application/json", strings.NewReader(`{"id":"runtime-extra","mode":"mock","match":{"method":"GET","path":"/v1/runtime"},"response":{"status":200,"body_type":"json","body":"{\"source\":\"runtime\"}"}}`))
+	if err != nil || rtResp.StatusCode != 201 {
+		t.Fatalf("create runtime route: err=%v resp=%v", err, rtResp)
+	}
+	_ = rtResp.Body.Close()
+
+	// 4. Commit v2 in Git repo and trigger POST /_admin/git/sync
+	writeRepoFile("mocks/default/shared.md", `---
+id: shared-health
+match:
+  method: GET
+  path: /v1/health
+---
+
+## Response
+`+"```yaml"+`
+status: 200
+`+"```"+`
+`+"```json"+`
+{"source":"git-v2"}
+`+"```"+`
+`)
+	if _, err := wt.Commit("update shared health to v2", &gogit.CommitOptions{Author: sig}); err != nil {
+		t.Fatalf("Commit 2: %v", err)
+	}
+
+	syncResp, err := http.Post(admSrv.URL+"/_admin/git/sync", "application/json", nil)
+	if err != nil || syncResp.StatusCode != 200 {
+		t.Fatalf("POST /_admin/git/sync: err=%v resp=%v", err, syncResp)
+	}
+	_ = syncResp.Body.Close()
+
+	// Verify v2 is live, local overlay STILL wins, and runtime route STILL exists
+	if got := getBody(dpSrv.URL + "/v1/health"); !strings.Contains(got, `"git-v2"`) {
+		t.Fatalf("expected git-v2 after sync, got %s", got)
+	}
+	if got := getBody(dpSrv.URL + "/v1/squad"); !strings.Contains(got, `"local-overlay"`) {
+		t.Fatalf("expected local-overlay after sync, got %s", got)
+	}
+	if got := getBody(dpSrv.URL + "/v1/runtime"); !strings.Contains(got, `"runtime"`) {
+		t.Fatalf("expected runtime route preserved after git sync, got %s", got)
 	}
 }

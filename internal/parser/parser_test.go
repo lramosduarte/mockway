@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -321,5 +322,60 @@ on_message:
 	ValidateRoute(rw, &cfg, false, &vrW)
 	if vrW.HasErrors() || vrW.HasWarnings() {
 		t.Fatalf("expected clean WS validation, got errors=%+v warnings=%+v", vrW.Errors, vrW.Warnings)
+	}
+}
+
+func TestLoadDirectoriesLayeredMerge(t *testing.T) {
+	baseDir := t.TempDir()
+	squadDir := t.TempDir()
+
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile(filepath.Join(baseDir, "_config.yaml"), "scenario_header: X-Base-Scenario\nauth_presets:\n  base_preset:\n    type: bearer\n    token: base\n")
+	writeFile(filepath.Join(baseDir, "default", "orders.md"), "---\nid: orders-get\nmatch:\n  method: GET\n  path: /v1/orders\n---\n## Response\n```yaml\nstatus: 200\n```\n```json\n{\"source\":\"base\"}\n```\n")
+	writeFile(filepath.Join(baseDir, "default", "users.md"), "---\nid: users-get\nmatch:\n  method: GET\n  path: /v1/users\n---\n## Response\n```yaml\nstatus: 200\n```\n```json\n{\"source\":\"base\"}\n```\n")
+	writeFile(filepath.Join(baseDir, "scenarios", "outage", "orders.md"), "---\nid: orders-get\nmatch:\n  method: GET\n  path: /v1/orders\n---\n## Response\n```yaml\nstatus: 503\n```\n")
+
+	// Squad overrides orders-get, adds squad-only route, extends outage scenario, and adds its own scenario.
+	writeFile(filepath.Join(squadDir, "_config.yaml"), "auth_presets:\n  squad_preset:\n    type: bearer\n    token: squad\n")
+	writeFile(filepath.Join(squadDir, "default", "orders.md"), "---\nid: orders-get\nmatch:\n  method: GET\n  path: /v1/orders\n---\n## Response\n```yaml\nstatus: 201\n```\n```json\n{\"source\":\"squad\"}\n```\n")
+	writeFile(filepath.Join(squadDir, "default", "checkout.md"), "---\nid: checkout-post\nmatch:\n  method: POST\n  path: /v1/checkout\n---\n## Response\n```yaml\nstatus: 202\n```\n")
+	writeFile(filepath.Join(squadDir, "scenarios", "outage", "checkout.md"), "---\nid: checkout-post\nmatch:\n  method: POST\n  path: /v1/checkout\n---\n## Response\n```yaml\nstatus: 502\n```\n")
+
+	loaded, err := LoadDirectories([]string{baseDir, squadDir})
+	if err != nil {
+		t.Fatalf("LoadDirectories failed: %v", err)
+	}
+	if loaded.Result.HasErrors() {
+		t.Fatalf("unexpected validation errors: %+v", loaded.Result.Errors)
+	}
+	if loaded.Config.ScenarioHeader != "X-Base-Scenario" {
+		t.Fatalf("expected preserved base scenario_header, got %q", loaded.Config.ScenarioHeader)
+	}
+	if _, ok := loaded.Config.AuthPresets["base_preset"]; !ok {
+		t.Fatalf("expected base_preset to be preserved in merged auth_presets")
+	}
+	if _, ok := loaded.Config.AuthPresets["squad_preset"]; !ok {
+		t.Fatalf("expected squad_preset in merged auth_presets")
+	}
+	if len(loaded.Defaults) != 3 {
+		t.Fatalf("expected 3 merged default routes, got %d", len(loaded.Defaults))
+	}
+	for _, r := range loaded.Defaults {
+		if r.ID == "orders-get" && r.Response.Status != 201 {
+			t.Fatalf("expected squad to override orders-get status=201, got %d", r.Response.Status)
+		}
+	}
+	outage := loaded.Scenarios["outage"]
+	if outage == nil || len(outage.Routes) != 2 {
+		t.Fatalf("expected merged outage scenario with 2 routes, got %+v", outage)
 	}
 }

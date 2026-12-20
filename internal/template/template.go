@@ -353,7 +353,11 @@ func formatValue(val any, jsonMode bool, inQuotes bool) string {
 		if val == nil {
 			return ""
 		}
-		raw, err := json.Marshal(toString(val))
+		s := toString(val)
+		if isSafeJSONString(s) {
+			return s
+		}
+		raw, err := json.Marshal(s)
 		if err != nil || len(raw) < 2 {
 			return ""
 		}
@@ -363,11 +367,35 @@ func formatValue(val any, jsonMode bool, inQuotes bool) string {
 	if val == nil {
 		return "null"
 	}
+	switch v := val.(type) {
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case bool:
+		return strconv.FormatBool(v)
+	case string:
+		if isSafeJSONString(v) {
+			return `"` + v + `"`
+		}
+	}
 	raw, err := json.Marshal(val)
 	if err != nil {
 		return "null"
 	}
 	return string(raw)
+}
+
+func isSafeJSONString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func toString(val any) string {
@@ -406,6 +434,13 @@ func isEmpty(val any) bool {
 
 // tokenize splits a template expression respecting quoted strings (including \"...\").
 func tokenize(expr string) ([]string, error) {
+	// Fast path for single-token expressions (e.g. req.params.id, now, random_id)
+	if !strings.ContainsAny(expr, " \t\"'\\") {
+		if expr == "" {
+			return nil, nil
+		}
+		return []string{expr}, nil
+	}
 	// Normalize escaped quotes \" used inside JSON string literals.
 	norm := strings.ReplaceAll(expr, `\"`, `"`)
 	var tokens []string
@@ -458,15 +493,24 @@ func unquote(s string) string {
 const alphaNum = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 func randomAlphaNum(n int) string {
-	b := make([]byte, n)
-	max := big.NewInt(int64(len(alphaNum)))
-	for i := range b {
-		idx, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			b[i] = '0'
-			continue
-		}
-		b[i] = alphaNum[idx.Int64()]
+	if n <= 0 {
+		return ""
 	}
-	return string(b)
+	var stackBuf [32]byte
+	var raw []byte
+	if n <= len(stackBuf) {
+		raw = stackBuf[:n]
+	} else {
+		raw = make([]byte, n)
+	}
+	if _, err := rand.Read(raw); err != nil {
+		for i := range raw {
+			raw[i] = '0'
+		}
+		return string(raw)
+	}
+	for i := range raw {
+		raw[i] = alphaNum[int(raw[i])%len(alphaNum)]
+	}
+	return string(raw)
 }

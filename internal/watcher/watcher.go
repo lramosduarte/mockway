@@ -54,12 +54,26 @@ func Watch(ctx context.Context, dir string, interval time.Duration, onChange fun
 	})
 }
 
-// WatchWithOptions monitors dir for changes in .md, _config.yaml/_config.yml, and body_file assets
+// WatchWithOptions monitors a single dir for changes in .md, _config.yaml/_config.yml, and body_file assets
 // under default/ and scenarios/, ignoring hidden and editor temporary files.
 // Content-based SHA-256 hashing + debounce works reliably across local filesystems, Docker bind mounts,
 // and Kubernetes ConfigMaps regardless of filesystem mtime granularity.
 func WatchWithOptions(ctx context.Context, dir string, opts Options, onChange func(ChangeSet)) {
-	if dir == "" || onChange == nil {
+	if strings.TrimSpace(dir) == "" || onChange == nil {
+		return
+	}
+	WatchDirs(ctx, []string{dir}, opts, onChange)
+}
+
+// WatchDirs monitors multiple mock directories simultaneously and triggers onChange when any file changes.
+func WatchDirs(ctx context.Context, dirs []string, opts Options, onChange func(ChangeSet)) {
+	var cleanDirs []string
+	for _, d := range dirs {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			cleanDirs = append(cleanDirs, trimmed)
+		}
+	}
+	if len(cleanDirs) == 0 || onChange == nil {
 		return
 	}
 	interval := opts.Interval
@@ -71,7 +85,7 @@ func WatchWithOptions(ctx context.Context, dir string, opts Options, onChange fu
 		debounce = 0
 	}
 
-	committed := snapshot(dir)
+	committed := snapshotDirs(cleanDirs)
 	var pending map[string]string
 	var pendingSince time.Time
 
@@ -84,7 +98,7 @@ func WatchWithOptions(ctx context.Context, dir string, opts Options, onChange fu
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				cur := snapshot(dir)
+				cur := snapshotDirs(cleanDirs)
 
 				if pending == nil {
 					if mapsEqual(committed, cur) {
@@ -125,6 +139,20 @@ func WatchWithOptions(ctx context.Context, dir string, opts Options, onChange fu
 			}
 		}
 	}()
+}
+
+func snapshotDirs(dirs []string) map[string]string {
+	if len(dirs) == 1 {
+		return snapshot(dirs[0])
+	}
+	combined := map[string]string{}
+	for _, dir := range dirs {
+		base := filepath.Base(dir)
+		for rel, hash := range snapshot(dir) {
+			combined[base+"/"+rel] = hash
+		}
+	}
+	return combined
 }
 
 func snapshot(dir string) map[string]string {

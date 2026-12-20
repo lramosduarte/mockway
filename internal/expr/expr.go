@@ -3,9 +3,18 @@ package expr
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	exprlib "github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
+)
+
+const maxCompiledCache = 4096
+
+var (
+	programCache     sync.Map // string -> *Program
+	programCacheSize atomic.Int64
 )
 
 // Program is a compiled boolean `when` expression.
@@ -21,11 +30,20 @@ func Compile(source string) (*Program, error) {
 	if s == "" {
 		return nil, nil
 	}
+	if cached, ok := programCache.Load(s); ok {
+		return cached.(*Program), nil
+	}
 	p, err := exprlib.Compile(s, exprlib.AllowUndefinedVariables(), exprlib.AsBool())
 	if err != nil {
 		return nil, fmt.Errorf("invalid when expression %q: %w", s, err)
 	}
-	return &Program{source: s, prog: p}, nil
+	compiled := &Program{source: s, prog: p}
+	if programCacheSize.Load() < maxCompiledCache {
+		if _, loaded := programCache.LoadOrStore(s, compiled); !loaded {
+			programCacheSize.Add(1)
+		}
+	}
+	return compiled, nil
 }
 
 // Eval evaluates the compiled expression against env.
@@ -60,26 +78,44 @@ func EvalString(source string, env map[string]any) (bool, error) {
 	return p.Eval(env)
 }
 
+var (
+	emptyAnyMap = map[string]any{}
+	emptyStrMap = map[string]string{}
+	emptyReqMap = map[string]any{"body": emptyAnyMap, "headers": emptyStrMap, "query": emptyStrMap, "params": emptyStrMap}
+	emptyResMap = map[string]any{"body": emptyAnyMap, "headers": emptyStrMap}
+)
+
 func normalizeEnv(env map[string]any) map[string]any {
+	if env != nil {
+		req, hasReq := env["req"]
+		_, hasRes := env["res"]
+		_, hasSteps := env["steps"]
+		_, hasEnv := env["env"]
+		if hasReq && hasRes && hasSteps && hasEnv {
+			if reqMap, ok := req.(map[string]any); !ok || reqMap["body"] != nil {
+				return env
+			}
+		}
+	}
 	out := make(map[string]any, len(env)+4)
 	for k, v := range env {
 		out[k] = v
 	}
 	if _, ok := out["req"]; !ok {
-		out["req"] = map[string]any{"body": map[string]any{}, "headers": map[string]string{}, "query": map[string]string{}, "params": map[string]string{}}
+		out["req"] = emptyReqMap
 	} else if reqMap, ok := out["req"].(map[string]any); ok {
 		if reqMap["body"] == nil {
-			reqMap["body"] = map[string]any{}
+			reqMap["body"] = emptyAnyMap
 		}
 	}
 	if _, ok := out["res"]; !ok {
-		out["res"] = map[string]any{"body": map[string]any{}, "headers": map[string]string{}}
+		out["res"] = emptyResMap
 	}
 	if _, ok := out["steps"]; !ok {
-		out["steps"] = map[string]any{}
+		out["steps"] = emptyAnyMap
 	}
 	if _, ok := out["env"]; !ok {
-		out["env"] = map[string]string{}
+		out["env"] = emptyStrMap
 	}
 	return out
 }

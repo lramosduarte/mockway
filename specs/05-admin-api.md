@@ -62,7 +62,18 @@ Returns an operational summary of the running server.
   "version": "0.3.0",
   "uptime_seconds": 1432,
   "mocks_dir": "./examples/mocks",
+  "mocks_dirs": ["./examples/mocks"],
   "auth_enabled": false,
+  "git_sync": {
+    "enabled": false,
+    "repo": "",
+    "ref": "",
+    "sub_path": "",
+    "commit": "",
+    "transport": "",
+    "last_synced_at": null,
+    "last_error": ""
+  },
   "state_db": {
     "enabled": false,
     "path": ""
@@ -121,7 +132,13 @@ Clears **all** routes and overrides in the Runtime layer (leaving `default/`, di
 ```
 
 ### `POST /_admin/reload`
-Atomically reloads `_config.yaml`, `default/`, and `scenarios/` from disk. If any file fails validation, the previous valid snapshot remains active and the endpoint returns `400` with per-file diagnostics.
+Atomically syncs `--git-repo` (if enabled) and reloads `_config.yaml`, `default/`, and `scenarios/` across all configured mock directories. If any file fails validation, the previous valid snapshot remains active and the endpoint returns `400` with per-file diagnostics.
+
+### `POST /_admin/git/sync`
+Protected by `--admin-token` (when enabled). Explicitly triggers a Git repository sync + atomic store reload and returns sync metadata (`changed`, `commit`, `default_routes`, `scenarios`).
+
+### `POST /_admin/webhooks/git`
+Push webhook endpoint for GitHub / GitLab instant sync. Authenticated via its dedicated `--git-webhook-secret` (independent of `--admin-token`) using `X-Hub-Signature-256` (GitHub HMAC-SHA256), `X-Gitlab-Token` (GitLab), or `X-Webhook-Secret`. Returns `404` when `--git-webhook-secret` is not configured, `401` on invalid signature, and `200 OK` (either `{"ignored": true}` on branch mismatch or `{"synced": true, ...}`).
 
 **Response `200 OK`:**
 ```json

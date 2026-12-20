@@ -35,6 +35,7 @@ Three primary tabs (**`Routes`**, **`Scenarios`**, **`Inspector & Logs`**) benea
 - **`OpenAPI 3.1`**: downloads live OpenAPI 3.1 YAML via `GET /_admin/export/openapi?format=yaml&include_scenarios=true`.
 - **`? DSL Help`**: opens an offline 4-panel **Mockway DSL & UI Cheat Sheet** modal covering `.md` sections, matcher operators, `when` expressions, `{{...}}` templates/helpers, `## Request` keywords, and runtime headers.
 - **`SQLite` badge**: shown when `--state-db` persistence is active.
+- **`Git` badge**: shown when `--git-repo` sync is active (`Git: <ref>@<short-sha>`, amber if `last_error` is non-empty); topbar **Reload .md** becomes **Sync & Reload**.
 - **Admin Token Authentication (when `--admin-token` is enabled)**: if the Admin API returns `401 unauthorized`, the UI displays a login modal that authenticates via `POST /_admin/auth/login` (setting an `HttpOnly` cookie used automatically by fetch, SSE, and `.zip` downloads) and shows a **Sign Out** button in the topbar.
 
 ---

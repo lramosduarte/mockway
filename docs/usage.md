@@ -467,3 +467,79 @@ curl -N -H "X-Api-Key: demo-key" http://localhost:4000/v1/payments/pay_123/event
 - Both SSE and WebSocket routes run `## Request` contract validation **before** sending SSE headers or upgrading to HTTP `101`.
 - Graceful shutdown closes active SSE connections cleanly and sends WebSocket `1001 Going Away`.
 - A bounded transcript (capped at `inspector.max_body_bytes`) is recorded into the Inspector upon stream closure.
+
+---
+
+## 13. Multi-Directory `--mocks` Overlays & Git Repository Sync
+
+### Layer Multiple Mock Directories (Platform Base + Squad Overrides)
+
+Pass `--mocks` multiple times (or colon-separated in `MOCKWAY_MOCKS_DIR`) so later directories override earlier ones by route `id`, while merging `scenarios/` and `_config.yaml`:
+
+```bash
+mockway serve \
+  --mocks /mocks-platform \
+  --mocks /mocks-squad \
+  --watch
+```
+
+### Sync Directly from a Public or Private Git Repository
+
+Works 100% in pure Go (`CGO_ENABLED=0`) inside the `distroless` container — no `git` or `ssh` binary needed:
+
+```bash
+# Public repository (HTTPS) + 60s polling
+mockway serve \
+  --git-repo https://github.com/org/platform-mocks \
+  --git-ref main \
+  --git-path mocks \
+  --git-poll 60s
+
+# Private repository with HTTPS Token (PAT / GitLab Deploy Token) + local squad overlay
+mockway serve \
+  --git-repo https://github.com/org/private-mocks.git \
+  --git-ref main \
+  --git-path mocks \
+  --git-token-file /run/secrets/git_token \
+  --git-poll 60s \
+  --git-webhook-secret "$MOCKWAY_GIT_WEBHOOK_SECRET" \
+  --mocks ./squad-overrides \
+  --watch \
+  --state-db /data/state.db
+
+# Private repository with SSH Deploy Key (read-only)
+mockway serve \
+  --git-repo git@github.com:org/private-mocks.git \
+  --git-ref main \
+  --git-path mocks \
+  --git-ssh-key-file /run/secrets/deploy_key \
+  --git-ssh-known-hosts /run/secrets/known_hosts \
+  --git-poll 60s
+```
+
+- **Instant push updates (webhook)**: point a GitHub (`X-Hub-Signature-256`) or GitLab (`X-Gitlab-Token`) push webhook at `POST /_admin/webhooks/git` with `--git-webhook-secret` (isolated from `--admin-token`).
+- **Safe reloads**: if a newly pushed commit contains an invalid `.md`, mockway rejects the reload, keeps the previous valid snapshot active, records a `git.sync_failed` audit event, and surfaces `git_sync.last_error` in `GET /_admin/status` and the Web UI topbar.
+- **Manual sync**: call `POST /_admin/git/sync` or click **Sync & Reload** in the Web UI.
+
+### Corporate Docker Compose Example (Custom Volume + SQLite)
+
+```yaml
+services:
+  mockway:
+    image: ghcr.io/lramosduarte/mockway:latest
+    ports:
+      - "4000:4000"
+      - "4001:4001"
+    environment:
+      MOCKWAY_MOCKS_DIR: /mocks-platform:/mocks-squad
+      MOCKWAY_STATE_DB: /data/state.db
+      MOCKWAY_WATCH: "true"
+      MOCKWAY_ADMIN_TOKEN: "${MOCKWAY_ADMIN_TOKEN}"
+    volumes:
+      - ./platform-mocks:/mocks-platform:ro
+      - ./squad-mocks:/mocks-squad:ro
+      - mockway_state:/data
+
+volumes:
+  mockway_state:
+```
