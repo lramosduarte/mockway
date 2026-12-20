@@ -115,9 +115,10 @@ func TestTimesAtomicConcurrency(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			if res.Route.Response.Status == 503 {
+			switch res.Route.Response.Status {
+			case 503:
 				count503++
-			} else if res.Route.Response.Status == 200 {
+			case 200:
 				count200++
 			}
 			mu.Unlock()

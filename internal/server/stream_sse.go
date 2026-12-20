@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -161,9 +160,7 @@ func (dp *DataPlane) handleSSE(
 	shutdownCh := dp.getShutdownContext().Done()
 	rc := http.NewResponseController(w)
 	writeChunk := func(chunk string) error {
-		if err := rc.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			// Ignore unsupported deadline errors (e.g. httptest.ResponseRecorder).
-		}
+		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if _, err := w.Write([]byte(chunk)); err != nil {
 			return err
 		}
