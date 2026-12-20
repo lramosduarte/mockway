@@ -848,7 +848,8 @@ func (a *API) handleImportScenarios(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			ext := strings.ToLower(filepath.Ext(fh.Filename))
-			if ext == ".zip" {
+			switch ext {
+			case ".zip":
 				fallback := defaultName
 				if fallback == "" {
 					fallback = strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
@@ -857,13 +858,13 @@ func (a *API) handleImportScenarios(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
 					return
 				}
-			} else if ext == ".md" {
+			case ".md":
 				scName := defaultName
 				if scName == "" {
 					scName = strings.TrimSuffix(filepath.Base(fh.Filename), filepath.Ext(fh.Filename))
 				}
 				addFile(scName, fh.Filename, data)
-			} else {
+			default:
 				writeError(w, http.StatusBadRequest, "invalid_payload", fmt.Sprintf("unsupported file %q (only .md and .zip are supported)", fh.Filename), nil)
 				return
 			}

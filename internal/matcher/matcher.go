@@ -207,7 +207,6 @@ func matchPath(pattern, actual string) (params map[string]string, hasWildcard bo
 
 	lastIsWildcard := patSegs[len(patSegs)-1] == "*"
 	if lastIsWildcard {
-		hasWildcard = true
 		prefix := patSegs[:len(patSegs)-1]
 		if len(actSegs) < len(prefix) {
 			return nil, false, 0, 0, false

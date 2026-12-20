@@ -320,7 +320,7 @@ func formatSSEFrame(item domain.StreamEvent, tplCtx *template.Context) string {
 		b.WriteString("event: " + template.Render(item.Event, tplCtx) + "\n")
 	}
 	if item.Retry > 0 {
-		b.WriteString(fmt.Sprintf("retry: %d\n", item.Retry))
+		fmt.Fprintf(&b, "retry: %d\n", item.Retry)
 	}
 	renderedData := renderStreamPayload(item.Data, item.Type, tplCtx)
 	for _, line := range strings.Split(renderedData, "\n") {

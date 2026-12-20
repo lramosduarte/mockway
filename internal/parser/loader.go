@@ -328,9 +328,6 @@ func ValidateRoute(r *domain.Route, cfg *domain.Config, isStaticDefault bool, re
 	if r.Response.Status != 0 && (r.Response.Status < 100 || r.Response.Status > 599) {
 		res.AddError(file, r.ID, "response.status", fmt.Sprintf("status %d must be between 100 and 599", r.Response.Status))
 	}
-	if r.Response.BodyFile != "" && r.Response.Body != "" && r.SourceFile == "" {
-		// When loaded from disk we populate Body from BodyFile; inline + body_file check for raw parses:
-	}
 	if r.Response.Delay != "" {
 		if _, _, err := domain.ParseDurationRange(r.Response.Delay); err != nil {
 			res.AddError(file, r.ID, "response.delay", err.Error())

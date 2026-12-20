@@ -148,11 +148,9 @@ func resolveSchema(schema map[string]any, doc map[string]any, seen map[string]bo
 				chosen = sub
 			}
 		}
-		if chosen != nil {
-			for k, v := range chosen {
-				if _, exists := out[k]; !exists {
-					out[k] = v
-				}
+		for k, v := range chosen {
+			if _, exists := out[k]; !exists {
+				out[k] = v
 			}
 		}
 		if nullable {

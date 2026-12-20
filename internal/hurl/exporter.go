@@ -75,7 +75,7 @@ func ExportHurl(routes []*domain.Route, opts ExportOptions) ([]byte, []string, e
 	for _, r := range selected {
 		if r.Mode == domain.ModeWS {
 			warnings = append(warnings, fmt.Sprintf("route %q uses mode=ws (WebSocket); skipped in .hurl export", r.ID))
-			b.WriteString(fmt.Sprintf("\n# Skipped WebSocket route: %s (%s %s)\n", r.ID, r.Match.Method, r.Match.Path))
+			fmt.Fprintf(&b, "\n# Skipped WebSocket route: %s (%s %s)\n", r.ID, r.Match.Method, r.Match.Path)
 			continue
 		}
 		if r.Mode == domain.ModeSSE {
@@ -93,7 +93,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 	if title == "" {
 		title = r.ID
 	}
-	b.WriteString(fmt.Sprintf("# %s (%s)\n", title, r.ID))
+	fmt.Fprintf(b, "# %s (%s)\n", title, r.ID)
 	if strings.TrimSpace(r.Description) != "" {
 		for _, line := range strings.Split(strings.TrimSpace(r.Description), "\n") {
 			if t := strings.TrimSpace(line); t != "" {
@@ -107,7 +107,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 		method = "GET"
 	}
 	samplePath := materializePathParams(r.Match.Path)
-	b.WriteString(fmt.Sprintf("%s %s%s\n", method, baseURL, samplePath))
+	fmt.Fprintf(b, "%s %s%s\n", method, baseURL, samplePath)
 
 	// Collect request headers from scenario, match.headers, and ## Request.headers
 	reqHeaders := map[string]string{}
@@ -140,7 +140,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 	}
 
 	for _, k := range sortedKeys(reqHeaders) {
-		b.WriteString(fmt.Sprintf("%s: %s\n", k, reqHeaders[k]))
+		fmt.Fprintf(b, "%s: %s\n", k, reqHeaders[k])
 	}
 
 	// Query params from match.query and ## Request.query
@@ -158,7 +158,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 	if len(queryMap) > 0 {
 		b.WriteString("[QueryStringParams]\n")
 		for _, k := range sortedKeys(queryMap) {
-			b.WriteString(fmt.Sprintf("%s: %s\n", k, queryMap[k]))
+			fmt.Fprintf(b, "%s: %s\n", k, queryMap[k])
 		}
 	}
 
@@ -171,7 +171,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 	if status == 0 {
 		status = 200
 	}
-	b.WriteString(fmt.Sprintf("HTTP %d\n", status))
+	fmt.Fprintf(b, "HTTP %d\n", status)
 
 	// Collect captures needed by subsequent ## Chain steps.
 	resCaptures := map[string]string{}             // hurlVar -> query
@@ -183,7 +183,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 	if len(resCaptures) > 0 {
 		b.WriteString("[Captures]\n")
 		for _, varName := range sortedKeys(resCaptures) {
-			b.WriteString(fmt.Sprintf("%s: %s\n", varName, resCaptures[varName]))
+			fmt.Fprintf(b, "%s: %s\n", varName, resCaptures[varName])
 		}
 	}
 
@@ -215,16 +215,16 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 			if stepTitle == "" {
 				stepTitle = fmt.Sprintf("Step %d (%s)", i+1, stepID)
 			}
-			b.WriteString(fmt.Sprintf("# %s\n", stepTitle))
+			fmt.Fprintf(b, "# %s\n", stepTitle)
 			if strings.TrimSpace(step.When) != "" {
-				b.WriteString(fmt.Sprintf("# when: %s\n", strings.TrimSpace(step.When)))
+				fmt.Fprintf(b, "# when: %s\n", strings.TrimSpace(step.When))
 			}
 
 			stepMethod := strings.ToUpper(strings.TrimSpace(step.Method))
 			if stepMethod == "" {
 				stepMethod = "POST"
 			}
-			b.WriteString(fmt.Sprintf("%s %s\n", stepMethod, rewriteMockwayTemplatesToHurl(step.URL)))
+			fmt.Fprintf(b, "%s %s\n", stepMethod, rewriteMockwayTemplatesToHurl(step.URL))
 
 			stepHeaders := map[string]string{}
 			for k, v := range step.Headers {
@@ -248,22 +248,22 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 				}
 			}
 			for _, k := range sortedKeys(stepHeaders) {
-				b.WriteString(fmt.Sprintf("%s: %s\n", k, stepHeaders[k]))
+				fmt.Fprintf(b, "%s: %s\n", k, stepHeaders[k])
 			}
 
 			if len(step.Query) > 0 || (step.Auth != nil && strings.EqualFold(step.Auth.Type, "api-key") && step.Auth.Query != "") {
 				b.WriteString("[QueryStringParams]\n")
 				for _, k := range sortedKeys(step.Query) {
-					b.WriteString(fmt.Sprintf("%s: %s\n", k, rewriteMockwayTemplatesToHurl(step.Query[k])))
+					fmt.Fprintf(b, "%s: %s\n", k, rewriteMockwayTemplatesToHurl(step.Query[k]))
 				}
 				if step.Auth != nil && strings.EqualFold(step.Auth.Type, "api-key") && step.Auth.Query != "" {
-					b.WriteString(fmt.Sprintf("%s: %s\n", step.Auth.Query, rewriteMockwayTemplatesToHurl(step.Auth.Value)))
+					fmt.Fprintf(b, "%s: %s\n", step.Auth.Query, rewriteMockwayTemplatesToHurl(step.Auth.Value))
 				}
 			}
 
 			if basicAuth != nil {
 				b.WriteString("[BasicAuth]\n")
-				b.WriteString(fmt.Sprintf("%s: %s\n", rewriteMockwayTemplatesToHurl(basicAuth.Username), rewriteMockwayTemplatesToHurl(basicAuth.Password)))
+				fmt.Fprintf(b, "%s: %s\n", rewriteMockwayTemplatesToHurl(basicAuth.Username), rewriteMockwayTemplatesToHurl(basicAuth.Password))
 			}
 
 			var optsLines []string
@@ -299,7 +299,7 @@ func writeRouteToHurl(b *strings.Builder, r *domain.Route, baseURL string, opts 
 			if caps := stepCaptures[stepID]; len(caps) > 0 {
 				b.WriteString("[Captures]\n")
 				for _, varName := range sortedKeys(caps) {
-					b.WriteString(fmt.Sprintf("%s: %s\n", varName, caps[varName]))
+					fmt.Fprintf(b, "%s: %s\n", varName, caps[varName])
 				}
 			}
 		}

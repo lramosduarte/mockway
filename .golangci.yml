@@ -23,6 +23,8 @@ linters:
         - G306 # 0644 file permissions for Git-tracked Markdown/OpenAPI/Hurl files
     misspell:
       locale: US
+      ignore-rules:
+        - cancelled
   exclusions:
     rules:
       - path: _test\.go
