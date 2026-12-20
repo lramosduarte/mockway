@@ -122,6 +122,49 @@ textarea { width: 100%; resize: vertical; }
 .collapsible summary h3 { margin: 0; }
 .flow-node-contract { border-left: 3px solid var(--amber); }
 .flow-node-stream { border-left: 3px solid var(--green); }
+.template-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 16px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+.modal-card.help-modal {
+  max-width: 960px;
+  width: min(960px, 94vw);
+  max-height: 88vh;
+  overflow: auto;
+}
+.help-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 12px;
+}
+.help-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.help-card h4 { margin: 0 0 8px; color: #fff; font-size: 13px; }
+.help-card .detail-block { margin: 0; font-size: 11px; }
+.empty-onboarding {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 24px;
+  text-align: center;
+}
+.empty-onboarding h3 { margin: 0 0 6px; color: #fff; }
+.empty-onboarding-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
 
 .method {
   display: inline-block;

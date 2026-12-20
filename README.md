@@ -1,52 +1,103 @@
 # mockway
 
-A single-binary **Go** runtime HTTP mock server with **Markdown-defined defaults & scenarios**, **async webhook chains**, **selective reverse proxy/bypass**, **OpenTelemetry tracing**, and an **embedded browser Web UI** — controllable via **Admin API** or directly from your browser.
+A single-binary **Go** runtime HTTP mock server with **Markdown-defined defaults & scenarios**, **request contract validation**, **async webhook chains**, **selective reverse proxy/bypass**, **SSE/WebSocket mocking**, **OpenAPI/Redoc/Hurl import-export**, **OpenTelemetry tracing**, and an **embedded browser Web UI** — controllable via **Admin API** or directly from your browser.
 
-> **Status:** Phase 3 (`v0.3`) implemented — see [`specs/README.md`](./specs/README.md) and [`docs/usage.md`](./docs/usage.md).
+![mockway Web UI](./docs/images/ui-routes.png)
+
+## 2-Minute Quickstart
+
+### 1. Install or Run via Docker
+
+```bash
+# Install static binary (Linux / macOS)
+curl -fsSL https://raw.githubusercontent.com/lramosduarte/mockway/main/install.sh | sh
+
+# Or run directly via GitHub Container Registry (GHCR, ~36 MB distroless image)
+docker run --rm -p 4000:4000 -p 4001:4001 \
+  -v "$PWD/examples/mocks:/mocks:ro" \
+  ghcr.io/lramosduarte/mockway:latest \
+  serve --mocks /mocks --watch
+```
+
+- **Data Plane (Mock/Proxy/SSE/WS traffic):** `http://localhost:4000`
+- **Embedded Web UI (Browser):** `http://localhost:4001`
+- **Admin API:** `http://localhost:4001/_admin/...`
+
+### 2. Write Your First Mock (`.md`)
+
+Create `mocks/default/orders/create.md`:
+
+````markdown
+---
+id: orders-create
+name: Create order
+match:
+  method: POST
+  path: /v1/orders/:customerId
+  headers:
+    x-api-key: "*"
+---
+
+## Request
+```yaml
+validate: strict
+error_status: 422
+body:
+  amount: { type: integer, required: true, min: 1 }
+  customer.email: { type: string, required: true, format: email }
+```
+
+## Response
+```yaml
+status: 201
+delay: 50ms
+```
+```json
+{
+  "order_id": "ord_{{random_id}}",
+  "customer_id": "{{req.params.customerId}}",
+  "amount": {{req.body.amount}},
+  "created_at": "{{now}}"
+}
+```
+````
+
+Start `mockway serve --mocks ./mocks --watch` and call it:
+
+```bash
+curl -X POST http://localhost:4000/v1/orders/cus_42 \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: dev-secret" \
+  -d '{"amount": 19900, "customer": {"email": "alice@example.com"}}'
+```
 
 ## Key Features
 
-- **Git-versioned defaults + runtime overrides**: deploy with a `mocks/default/` folder of Markdown (`.md`) files active on boot, and override responses or add new routes at runtime without restarting or redeploying (optionally persisted across restarts via `--state-db` pure-Go SQLite).
-- **Scenarios (`scenarios/`)**: group behavioral variations (e.g., `insufficient-funds`, `gateway-outage`, `fraud-review`) and activate them globally (via UI/API) or scoped per request with the `X-Mock-Scenario` header.
-- **Request contract validation (`## Request`)**: validate incoming headers, query parameters, and dot-notation JSON body fields (`type`, `required`, `nullable`, `min`/`max`, `min_length`/`max_length`, `enum`, `pattern`, `format`, `min_items`/`max_items`) in `strict`, `warn`, or `off` mode.
-- **OpenAPI 3.x, Redoc & Hurl import/export**: scaffold Markdown routes and error scenarios from OpenAPI 3.0/3.1, Redoc HTML, or single-file Hurl chains (`mockway import openapi|redoc|hurl`), and export `mocks/` to OpenAPI 3.1 or `.hurl` (`mockway export openapi|hurl`, `GET /_admin/export/openapi`, `GET /_admin/export/hurl`).
-- **Mocked SSE & WebSocket streams (`mode: sse` / `mode: ws`)**: stream templated Server-Sent Events and interactive WebSocket hooks (`on_connect`, `on_message`, `echo`, heartbeats) with graceful shutdown and bounded Inspector transcripts.
-- **Chained webhooks (`## Chain`)**: respond immediately to a request and asynchronously trigger one or more sequential HTTP calls with delays, conditional `when` branches, built-in auth (`bearer`, `basic`, `api-key`, `hmac-sha256`, named presets), and data chaining (`{{steps.auth.body.access_token}}`).
-- **Selective proxy / bypass**: toggle any route between `mock`, `proxy`, or `off` at runtime, bypass per request with `X-Mock-Bypass: true`, or enable a global fallback proxy — plus one-click **Record → Mock** from live traffic.
-- **Full observability + OpenTelemetry (OTEL)**: native W3C Trace Context & Baggage propagation (`traceparent`, `tracestate`, `baggage`) across proxy and async webhook chains, structured `log/slog` logs (`text`/`json`) with `trace_id` and `span_id`, optional OTLP export, live SSE Inspector, and optional JSONL log sink (`--log-file`).
-- **Ephemeral overrides (`times` and `ttl`)**: return `500` for the next 2 calls (`times: 2`) to test retries, automatically falling back to `default` on the 3rd.
-- **Single Go binary + embedded Web UI**: zero desktop app or Node runtime; ships an embedded browser UI (including a visual route & chain flow diagram) powered entirely by the Admin API.
+- **Git-versioned defaults + runtime overrides**: keep baseline `.md` mocks in `mocks/default/`, override or add routes at runtime via UI/API without restarting, and optionally persist runtime state across restarts with `--state-db` (pure-Go SQLite).
+- **Scenarios (`scenarios/`)**: switch full behavioral presets globally, scope per request with `X-Mock-Scenario: <name>`, or upload `.md`/`.zip` scenarios directly in the Web UI.
+- **Request contract validation (`## Request`)**: validate headers, query params, and dot-notation JSON bodies (`type`, `required`, `nullable`, `min`/`max`, `min_length`/`max_length`, `enum`, `pattern`, `format`, `min_items`/`max_items`) in `warn`, `strict`, or `off` mode.
+- **OpenAPI 3.x, Redoc & Hurl import/export**: scaffold Markdown mocks from OpenAPI 3.0/3.1, Redoc HTML, or single-file Hurl chains (`mockway import openapi|redoc|hurl`), and export back to OpenAPI 3.1 or `.hurl`.
+- **Chained webhooks (`## Chain`)**: respond immediately and execute sequential async HTTP callbacks with delays, conditional `when` branches, retries, auth (`bearer`, `basic`, `api-key`, `hmac-sha256`, named presets), and data chaining (`{{steps.auth.body.access_token}}`).
+- **Mocked SSE & WebSocket streams (`mode: sse` / `mode: ws`)**: stream templated Server-Sent Events and interactive WebSocket hooks (`on_connect`, `on_message`, `echo`, heartbeats) with graceful shutdown and Inspector transcripts.
+- **Selective proxy / bypass & Record → Mock**: flip any route between `mock`, `proxy`, or `off`, bypass per request with `X-Mock-Bypass: true`, or promote real proxied calls into mocks in one click.
+- **Full observability + OpenTelemetry (OTEL)**: native W3C Trace Context/Baggage propagation across proxy and async chains, structured `log/slog` logs with `trace_id`/`span_id`, live SSE Inspector, optional JSONL sink, and optional OTLP export.
 
 ## Documentation
 
+### User Guides
+| Guide | What You'll Learn |
+| --- | --- |
+| [**Mock Language Guide (`.md` Cookbook)**](./docs/mock-language.md) | Copy-paste recipes for writing `.md` mocks: matching, `when`, `{{...}}` templates, `## Request`, `## Response`, `## Stream`, `## Chain`, and a 1-page cheat sheet |
+| [**Embedded Web UI Guide**](./docs/web-ui.md) | Visual walkthrough (with screenshots) of Routes, starter templates, Visual Flow Preview, Scenario `.md`/`.zip` uploads, Live Inspector, and `? DSL Help` |
+| [**Examples Walkthrough**](./examples/README.md) | Every ready-to-run file in `examples/mocks/` paired with exact `curl` / `hurl` / WebSocket commands |
+| [**CLI, Admin API & Deployment Guide**](./docs/usage.md) | CLI subcommands (`serve`, `validate`, `import`/`export`), Admin API workflows, `--state-db` SQLite, Docker/K8s single-port deployment, auth, and OTEL |
+
+### Technical Specifications & Project Info
 | Document | Contents |
 | --- | --- |
-| [`specs/README.md`](./specs/README.md) | Index of the 6 normative technical specifications (`01-architecture` through `06-web-ui`) |
-| [`specs/03-markdown-dsl.md`](./specs/03-markdown-dsl.md) | Formal specification and reference manual for the `.md` mock DSL |
-| [`specs/05-admin-api.md`](./specs/05-admin-api.md) | Complete HTTP contract for the Admin API (`/_admin/*`) |
-| [`docs/usage.md`](./docs/usage.md) | Hands-on usage guide with CLI, `curl`, browser UI, and deployment examples |
-| [`AGENTS.md`](./AGENTS.md) | General guidelines for AI agents and contributors |
-| [`examples/mocks/`](./examples/mocks/) | Working examples of `default/` mocks and `scenarios/` in Markdown |
-
-## Quick Preview
-
-```bash
-# Install binary (Linux / macOS)
-curl -fsSL https://raw.githubusercontent.com/lramosduarte/mockway/main/install.sh | sh
-
-# Or run via GitHub Container Registry (GHCR)
-docker run --rm -p 4000:4000 -p 4001:4001 ghcr.io/lramosduarte/mockway:latest
-
-# Run locally with repo defaults + hot-reload
-mockway serve --mocks ./examples/mocks --port 4000 --admin-port 4001 --watch
-
-# Run in 100% runtime mode (no mocks folder, global fallback proxy + API/UI)
-mockway serve --port 4000 --admin-port 4001 --fallback-proxy https://api-dev.example.local
-```
-
-- **Data Plane (Mock/Proxy traffic):** `http://localhost:4000`
-- **Embedded Web UI (Browser):** `http://localhost:4001`
-- **Admin API:** `http://localhost:4001/_admin/...`
+| [`specs/README.md`](./specs/README.md) | Normative specifications (`01-architecture` through `06-web-ui`) + WIP planned features (`07-planned-features.md`) |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.3.0`) |
+| [`AGENTS.md`](./AGENTS.md) | Architecture invariants and contribution guidelines |
 
 ## License
 

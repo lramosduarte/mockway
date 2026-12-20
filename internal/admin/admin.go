@@ -292,6 +292,11 @@ func (a *API) dispatchRoutes(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 
+	if path == "/routes/preview-markdown" && r.Method == http.MethodPost {
+		a.handlePreviewRouteMarkdown(w, r)
+		return
+	}
+
 	rest := strings.TrimPrefix(path, "/routes/")
 	if rest == "" {
 		writeError(w, http.StatusNotFound, "not_found", "missing route id", nil)
@@ -485,6 +490,32 @@ func (a *API) handleExportRoute(w http.ResponseWriter, _ *http.Request, id strin
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(md)) // #nosec G705 -- served as text/markdown with nosniff
+}
+
+func (a *API) handlePreviewRouteMarkdown(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+	rt, err := decodeRouteJSON(raw, "")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+	md, err := parser.SerializeMarkdown(rt)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "validation_error", err.Error(), nil)
+		return
+	}
+	cfg := a.store.Config()
+	var vr parser.ValidationResult
+	parser.ValidateRoute(rt, &cfg, false, &vr)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"markdown": md,
+		"errors":   vr.Errors,
+		"warnings": vr.Warnings,
+	})
 }
 
 func (a *API) handleTriggerChain(w http.ResponseWriter, r *http.Request, id string) {

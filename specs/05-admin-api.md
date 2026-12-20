@@ -256,6 +256,9 @@ Removes `:id` from the Runtime layer.
 ### `GET /_admin/routes/:id/export`
 Returns the route serialized as **Markdown** (`Content-Type: text/markdown; charset=utf-8`), ready to commit into `mocks/default/` or `mocks/scenarios/`.
 
+### `POST /_admin/routes/preview-markdown`
+Converts a route JSON payload into canonical **Markdown** (`{"markdown": "...", "errors": [...], "warnings": [...]}`) without mutating runtime state — used by the Web UI to keep the Form and Raw Markdown tabs synchronized.
+
 ### `POST /_admin/routes/:id/trigger-chain`
 Manually triggers the `Chain` of route `:id` without invoking the Data Plane.
 

@@ -316,3 +316,25 @@ func TestPartialChainReplayEndpoint(t *testing.T) {
 		t.Fatalf("unexpected replayed run: ok=%v run=%+v", ok, got)
 	}
 }
+
+func TestPreviewRouteMarkdownEndpoint(t *testing.T) {
+	adm, _, _, cleanup := newTestAPI(t, "", nil, nil)
+	defer cleanup()
+
+	body := `{"id":"preview-demo","mode":"mock","match":{"method":"POST","path":"/v1/demo"},"request":{"validate":"strict","error_status":422,"body":{"amount":{"type":"integer","required":true}}},"response":{"status":201,"body_type":"json","body":"{\"ok\":true}"}}`
+	rec := httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/routes/preview-markdown", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview-markdown: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var res struct {
+		Markdown string `json:"markdown"`
+		Errors   []any  `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !strings.Contains(res.Markdown, "## Request") || !strings.Contains(res.Markdown, "## Response") || len(res.Errors) != 0 {
+		t.Fatalf("unexpected preview result: errors=%+v md=\n%s", res.Errors, res.Markdown)
+	}
+}

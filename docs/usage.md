@@ -1,6 +1,11 @@
 # Practical Usage Guide — mockway
 
-This guide walks through common **mockway** workflows, from local development to deploying a repository-backed `mocks/` folder with runtime overrides, scenarios, webhooks, proxy/bypass, and OpenTelemetry tracing.
+This guide covers CLI commands, Admin API workflows, OpenAPI/Redoc/Hurl import & export, SQLite `--state-db`, proxy/bypass, and production container deployment.
+
+> **New to writing `.md` mocks or using the browser UI?**
+> - Start with the [**Mock Language Guide (`.md` Cookbook)**](./mock-language.md) for copy-paste `.md` recipes and a 1-page cheat sheet.
+> - See the [**Embedded Web UI Guide**](./web-ui.md) for a visual walkthrough with screenshots.
+> - Browse the [**Examples Walkthrough**](../examples/README.md) to try the sample suite right away.
 
 ---
 

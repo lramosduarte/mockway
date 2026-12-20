@@ -32,6 +32,9 @@ Three primary tabs (**`Routes`**, **`Scenarios`**, **`Inspector & Logs`**) benea
 - **Global Fallback Proxy**: quick `ON/OFF` switch + editable target URL (`PATCH /_admin/config/fallback-proxy`).
 - **Runtime Counter + Reset**: displays count of active runtime routes/overrides and resets back to repo defaults (`POST /_admin/runtime/reset`, with confirmation).
 - **Reload `.md`**: calls `POST /_admin/reload` and surfaces success toast or per-file validation errors.
+- **`OpenAPI 3.1`**: downloads live OpenAPI 3.1 YAML via `GET /_admin/export/openapi?format=yaml&include_scenarios=true`.
+- **`? DSL Help`**: opens an offline 4-panel **Mockway DSL & UI Cheat Sheet** modal covering `.md` sections, matcher operators, `when` expressions, `{{...}}` templates/helpers, `## Request` keywords, and runtime headers.
+- **`SQLite` badge**: shown when `--state-db` persistence is active.
 - **Admin Token Authentication (when `--admin-token` is enabled)**: if the Admin API returns `401 unauthorized`, the UI displays a login modal that authenticates via `POST /_admin/auth/login` (setting an `HttpOnly` cookie used automatically by fetch, SSE, and `.zip` downloads) and shows a **Sign Out** button in the topbar.
 
 ---
@@ -62,14 +65,16 @@ Each row displays:
    - **Flow** (opens directly on the Visual Flow Preview tab)
    - **Trigger Chain** (if `has_chain`, opens quick modal to test the chain manually)
    - **Revert** (if `overridden`) / **Delete** (if `runtime`)
+   - **Copy `curl`** (ready-to-run `curl` command with path params, headers, query, and sample body)
    - **Copy `.md`** (`GET /_admin/routes/:id/export` → clipboard or download)
    - **Copy `.hurl`** (`GET /_admin/export/hurl?route=:id` → clipboard)
+- **Empty State Onboarding (pure-runtime mode)**: when zero routes exist, displays quick-start CTAs (*Create JSON Mock*, *Create Webhook Chain*, *Upload Scenario*, *Open DSL Cheat Sheet*).
 
 ---
 
 ## 4. Drawer / Modal — Route Editor & Visual Flow Diagram
 
-Clicking **"+ New Route"** or **"Edit / Override"** opens a wide drawer with **3 synchronized sub-tabs**:
+Clicking **"+ New Route"** or **"Edit / Override"** opens a wide drawer with **3 synchronized sub-tabs** (and, when creating a new route, a **Start from template** chip bar offering `JSON Mock`, `Strict Contract`, `Webhook Chain`, `Reverse Proxy`, `SSE Stream`, and `WebSocket` presets):
 
 ### Sub-tab A: Form Editor
 - **General**: `id`, `name`, `mode` (`mock`/`proxy`/`sse`/`ws`/`off`), `priority`, `tags`, `times`, `ttl`.
@@ -82,7 +87,7 @@ Clicking **"+ New Route"** or **"Edit / Override"** opens a wide drawer with **3
 - For `overridden` routes, includes **"View original (default)"** toggle for quick diffing.
 
 ### Sub-tab B: Raw Markdown
-- Monospace editor showing the route in `.md` format (`03-markdown-dsl.md`).
+- Monospace editor showing the route in `.md` format (`03-markdown-dsl.md`), automatically synchronized from the Form via `POST /_admin/routes/preview-markdown` when switching tabs (plus a manual **Sync from Form** button).
 - Allows pasting a `.md` file directly and saving via `Content-Type: text/markdown` to `POST /_admin/routes` or `PUT /_admin/routes/:id`.
 - Renders backend validation errors inline above the editor.
 

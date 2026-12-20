@@ -27,6 +27,7 @@
       <span id="statedb-badge" class="pill pill-neutral hidden" title="SQLite runtime persistence enabled">SQLite</span>
       <span id="runtime-badge" class="pill pill-neutral">0 runtime</span>
       <button id="btn-export-openapi" class="btn btn-sm" title="Download OpenAPI 3.1 YAML">OpenAPI 3.1</button>
+      <button id="btn-help" class="btn btn-sm" title="Markdown DSL, Templates &amp; when Cheat Sheet">? DSL Help</button>
       <button id="btn-reset" class="btn btn-sm btn-danger">Reset Runtime</button>
       <button id="btn-reload" class="btn btn-sm">Reload .md</button>
       <button id="btn-new-route" class="btn btn-primary btn-sm">+ New Route</button>
@@ -116,6 +117,16 @@
           <button id="btn-save-route" class="btn btn-primary btn-sm">Apply to Runtime</button>
           <button id="btn-close-drawer" class="btn btn-sm">Close</button>
         </div>
+      </div>
+
+      <div id="template-bar" class="template-bar">
+        <span class="ctrl-label">Start from template:</span>
+        <button type="button" class="chip" data-tpl="json">JSON Mock</button>
+        <button type="button" class="chip" data-tpl="contract">Strict Contract</button>
+        <button type="button" class="chip" data-tpl="chain">Webhook Chain</button>
+        <button type="button" class="chip" data-tpl="proxy">Reverse Proxy</button>
+        <button type="button" class="chip" data-tpl="sse">SSE Stream</button>
+        <button type="button" class="chip" data-tpl="ws">WebSocket</button>
       </div>
 
       <div id="editor-error" class="alert-error hidden"></div>
@@ -228,6 +239,10 @@
 
         <!-- SUBTAB: RAW MARKDOWN -->
         <div id="subpanel-markdown" class="subpanel">
+          <div class="section-header" style="margin-top:0;margin-bottom:8px">
+            <span class="muted">Synced from Form automatically when editing via Form. Paste any valid <code>.md</code> route here.</span>
+            <button type="button" id="btn-sync-md" class="btn btn-xs">Sync from Form</button>
+          </div>
           <textarea id="f-markdown" class="mono markdown-editor" rows="28" placeholder="---&#10;id: my-route&#10;match:&#10;  method: GET&#10;  path: /health&#10;---"></textarea>
         </div>
 
@@ -237,6 +252,78 @@
         </div>
       </div>
     </aside>
+  </div>
+
+  <!-- DSL CHEAT SHEET MODAL -->
+  <div id="help-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card help-modal">
+      <div class="drawer-header" style="padding:0 0 12px;border-bottom:1px solid var(--border);margin-bottom:12px">
+        <div>
+          <h2 style="margin:0">Mockway DSL &amp; UI Cheat Sheet</h2>
+          <div class="muted">Quick offline reference for <code>.md</code> routes, templates, <code>when</code> expressions, contracts, chains, and streams.</div>
+        </div>
+        <button type="button" id="btn-close-help" class="btn btn-sm">Close</button>
+      </div>
+      <div class="help-grid">
+        <div class="help-card">
+          <h4>1. Document Sections (<code>.md</code>)</h4>
+          <pre class="detail-block">---
+id: payments-create
+mode: mock # mock | proxy | sse | ws | off
+priority: 0
+match:
+  method: POST
+  path: /v1/payments/:merchantId
+  headers: { x-api-key: "*" }
+  when: 'req.body.amount &gt; 0'
+---
+
+## Request   # optional contract (warn|strict|off)
+## Response  # status, delay, headers + payload
+## Stream    # used by mode: sse / mode: ws
+## Chain     # async webhooks (### 1. Step name)</pre>
+        </div>
+        <div class="help-card">
+          <h4>2. Matchers &amp; <code>when</code> Expressions</h4>
+          <pre class="detail-block"># Header / Query matcher operators:
+x-api-key: "*"           # must be present &amp; non-empty
+x-env: "!prod"           # not equal to "prod"
+x-id: "~/^[a-f0-9-]+$/"  # Go RE2 regex
+
+# Boolean when expressions (no {{ }}):
+req.body.amount &gt;= 10000
+req.headers["x-tenant"] in ["store-a", "store-b"]
+req.body.email endsWith "@example.com"
+steps.auth.status == 200 &amp;&amp; steps.auth.error == ""</pre>
+        </div>
+        <div class="help-card">
+          <h4>3. Templates (<code>{{ ... }}</code>) &amp; Helpers</h4>
+          <pre class="detail-block">{{req.params.id}}  {{req.query.q}}  {{req.headers.x-api-key}}
+{{req.body.customer.email}}   {{req.body.items.0.sku}}
+{{res.status}}  {{res.body.payment_id}}  {{steps.auth.body.token}}
+{{msg.raw}}     {{msg.body.type}}        # WebSocket on_message
+{{trace.id}}    {{trace.span_id}}        {{env.APP_BASE_URL}}
+
+# Built-in helpers:
+{{uuid}}  {{random_id}}  {{random_int 1 100}}
+{{now}}   {{now_unix}}   {{now_offset "+5m"}}
+{{default req.body.currency "USD"}}  {{url_encode req.query.q}}</pre>
+        </div>
+        <div class="help-card">
+          <h4>4. Contract, Streams &amp; Runtime Headers</h4>
+          <pre class="detail-block"># Per-request runtime control headers:
+X-Mock-Scenario: fraud-review   # route request to a scenario
+X-Mock-Scenario: default        # bypass active global scenario
+X-Mock-Bypass: true             # forward directly to upstream proxy
+
+# ## Request keywords:
+type: string|integer|number|boolean|array|object
+required, nullable, enum, default, min/max,
+min_length/max_length, pattern, min_items/max_items
+format: uuid | email | uri | date | date-time</pre>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- SCENARIO UPLOAD MODAL -->

@@ -14,7 +14,114 @@ const state = {
   editingOriginal: null,
   editingChain: [],
   activeSubtab: 'form',
+  formDirty: false,
   sse: null,
+};
+
+const ROUTE_TEMPLATES = {
+  json: {
+    id: 'orders-create',
+    name: 'Create order (JSON mock)',
+    mode: 'mock',
+    tags: ['orders'],
+    match: { method: 'POST', path: '/v1/orders/:customerId', headers: { 'x-api-key': '*' } },
+    response: {
+      status: 201,
+      delay: '50ms',
+      headers: { 'content-type': 'application/json' },
+      body_type: 'json',
+      body: JSON.stringify({ order_id: 'ord_{{random_id}}', customer_id: '{{req.params.customerId}}', status: 'CREATED', created_at: '{{now}}' }, null, 2),
+    },
+  },
+  contract: {
+    id: 'orders-strict',
+    name: 'Create order (strict contract)',
+    mode: 'mock',
+    tags: ['orders', 'contract'],
+    match: { method: 'POST', path: '/v1/orders' },
+    request: {
+      validate: 'strict',
+      error_status: 422,
+      headers: { 'x-api-key': { type: 'string', required: true, min_length: 8 } },
+      body: {
+        amount: { type: 'integer', required: true, min: 1 },
+        currency: { type: 'string', required: true, enum: ['USD', 'BRL', 'EUR'] },
+        'customer.email': { type: 'string', required: true, format: 'email' },
+      },
+    },
+    response: {
+      status: 201,
+      headers: { 'content-type': 'application/json' },
+      body_type: 'json',
+      body: JSON.stringify({ order_id: 'ord_{{random_id}}', amount: 0, status: 'VALIDATED' }, null, 2),
+    },
+  },
+  chain: {
+    id: 'payments-async-hook',
+    name: 'Payment with async webhook chain',
+    mode: 'mock',
+    tags: ['payments', 'webhooks'],
+    match: { method: 'POST', path: '/v1/payments' },
+    response: {
+      status: 202,
+      headers: { 'content-type': 'application/json' },
+      body_type: 'json',
+      body: JSON.stringify({ payment_id: 'pay_{{random_id}}', status: 'PENDING' }, null, 2),
+    },
+    chain: [
+      {
+        id: 'notify',
+        name: 'Send payment.approved webhook',
+        delay: '500ms',
+        method: 'POST',
+        url: '{{default req.body.callback_url "http://localhost:8080/webhooks"}}',
+        auth: { type: 'bearer', token: '{{env.WEBHOOK_TOKEN}}' },
+        body_type: 'json',
+        body: JSON.stringify({ event: 'payment.approved', payment_id: '{{res.body.payment_id}}', trace_id: '{{trace.id}}' }, null, 2),
+      },
+    ],
+  },
+  proxy: {
+    id: 'legacy-proxy',
+    name: 'Forward /legacy/* to upstream',
+    mode: 'proxy',
+    tags: ['proxy'],
+    proxy: { target: 'https://api-dev.example.local', strip_prefix: '/legacy', preserve_host: false },
+    match: { method: 'ANY', path: '/legacy/*' },
+    response: { status: 200 },
+  },
+  sse: {
+    id: 'events-stream-sse',
+    name: 'Order status SSE stream',
+    mode: 'sse',
+    tags: ['sse', 'streaming'],
+    match: { method: 'GET', path: '/v1/orders/:id/events' },
+    stream: {
+      heartbeat: '15s',
+      loop: false,
+      events: [
+        { event: 'order.pending', id: '{{uuid}}', delay: '50ms', type: 'json', data: { order_id: '{{req.params.id}}', status: 'PENDING' } },
+        { event: 'order.completed', id: '{{uuid}}', delay: '200ms', type: 'json', data: { order_id: '{{req.params.id}}', status: 'COMPLETED', at: '{{now}}' } },
+      ],
+    },
+    response: { status: 200 },
+  },
+  ws: {
+    id: 'realtime-room-ws',
+    name: 'Realtime WebSocket room',
+    mode: 'ws',
+    tags: ['ws', 'streaming'],
+    match: { method: 'GET', path: '/v1/ws/:room' },
+    stream: {
+      heartbeat: '20s',
+      on_connect: [{ delay: '20ms', type: 'json', data: { event: 'joined', room: '{{req.params.room}}' } }],
+      on_message: [
+        { when: 'msg.body.type == "ping"', type: 'json', data: { type: 'pong', at: '{{now}}' } },
+        { when: 'msg.raw startsWith "echo:"', echo: true },
+      ],
+    },
+    response: { status: 101 },
+  },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -149,6 +256,20 @@ function renderRoutes() {
 
   const list = $('#routes-list');
   if (filtered.length === 0) {
+    if (state.routes.length === 0) {
+      list.innerHTML = `
+        <div class="empty-onboarding">
+          <h3>No mock routes loaded yet</h3>
+          <p class="muted">You are running in pure runtime mode (no <code>--mocks</code> directory). Pick a quick start below:</p>
+          <div class="empty-onboarding-actions">
+            <button class="btn btn-primary btn-sm" data-onboard="new-json">+ Create JSON Mock</button>
+            <button class="btn btn-sm" data-onboard="new-chain">+ Create Webhook Chain</button>
+            <button class="btn btn-sm" data-onboard="upload-scenario">Upload Scenario (.md / .zip)</button>
+            <button class="btn btn-sm" data-onboard="help">? Open DSL Cheat Sheet</button>
+          </div>
+        </div>`;
+      return;
+    }
     list.innerHTML = `<div class="empty-state">No routes match the current filter. Click <b>+ New Route</b> to add one at runtime.</div>`;
     return;
   }
@@ -194,6 +315,7 @@ function renderRoutes() {
           ${r.has_chain ? '<button class="btn btn-xs" data-act="trigger">Trigger</button>' : ''}
           ${r.layer === 'overridden' ? '<button class="btn btn-xs btn-danger" data-act="revert">Revert</button>' : ''}
           ${r.layer === 'runtime' ? '<button class="btn btn-xs btn-danger" data-act="delete">Delete</button>' : ''}
+          <button class="btn btn-xs" data-act="copy-curl">Copy curl</button>
           <button class="btn btn-xs" data-act="export">Copy .md</button>
           <button class="btn btn-xs" data-act="export-hurl">Copy .hurl</button>
         </div>
@@ -416,16 +538,8 @@ function renderEventDetail(id) {
 
 // --- Route Editor Drawer & Visual Flow Diagram ---
 
-function openDrawer(route, markdown, original, startSubtab = 'form') {
-  state.editingRouteId = route?.id || null;
-  state.editingOriginal = original || null;
+function populateFormFromRoute(route, markdown) {
   state.editingChain = JSON.parse(JSON.stringify(route?.chain || []));
-
-  $('#drawer-title').textContent = route ? `Edit Route: ${route.id}` : 'New Runtime Route';
-  $('#drawer-subtitle').textContent = route ? `Layer: ${route.layer} · Source: ${route.source_file || 'runtime'}` : 'Will be created in the Runtime layer';
-  $('#btn-view-original').classList.toggle('hidden', !original);
-  $('#editor-error').classList.add('hidden');
-
   $('#f-id').value = route?.id || '';
   $('#f-name').value = route?.name || '';
   $('#f-mode').value = route?.mode || 'mock';
@@ -455,10 +569,109 @@ function openDrawer(route, markdown, original, startSubtab = 'form') {
   $('#f-resp-headers').value = route?.response?.headers ? JSON.stringify(route.response.headers, null, 2) : '';
   $('#f-resp-body').value = route?.response?.body || '';
   $('#f-markdown').value = markdown || '';
-
   renderChainStepsEditor();
+}
+
+function openDrawer(route, markdown, original, startSubtab = 'form') {
+  state.editingRouteId = route?.id || null;
+  state.editingOriginal = original || null;
+  state.formDirty = !markdown;
+
+  $('#drawer-title').textContent = route ? `Edit Route: ${route.id}` : 'New Runtime Route';
+  $('#drawer-subtitle').textContent = route ? `Layer: ${route.layer} · Source: ${route.source_file || 'runtime'}` : 'Will be created in the Runtime layer — pick a template above or fill the form';
+  $('#btn-view-original').classList.toggle('hidden', !original);
+  $('#template-bar').classList.toggle('hidden', !!route);
+  $('#editor-error').classList.add('hidden');
+
+  populateFormFromRoute(route, markdown);
   switchSubtab(startSubtab);
   $('#drawer-backdrop').classList.remove('hidden');
+}
+
+async function syncMarkdownFromForm(force = false) {
+  if (!force && !state.formDirty) return;
+  try {
+    const rt = collectRouteFromForm();
+    if (!rt.id) rt.id = 'new-route';
+    const res = await api('/routes/preview-markdown', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rt),
+    });
+    $('#f-markdown').value = res.markdown || '';
+    state.formDirty = false;
+  } catch (err) {
+    if (force) toast(err.message);
+  }
+}
+
+function buildCurlCommand(rt) {
+  const isSinglePort = API_BASE.includes('/api');
+  const dataOrigin = isSinglePort ? window.location.origin : `${window.location.protocol}//${window.location.hostname}:4000`;
+  const method = (rt.match?.method || 'GET').toUpperCase() === 'ANY' ? 'GET' : (rt.match?.method || 'GET').toUpperCase();
+  const samplePath = (rt.match?.path || '/').replace(/:([a-zA-Z0-9_]+)/g, '$1-demo').replace(/\*$/, 'example');
+
+  const queryParts = [];
+  for (const [k, v] of Object.entries(rt.match?.query || {})) {
+    queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v === '*' ? 'demo' : v)}`);
+  }
+  for (const [k, rule] of Object.entries(rt.request?.query || {})) {
+    if (!(rt.match?.query && k in rt.match.query)) {
+      const val = rule.default ?? (Array.isArray(rule.enum) && rule.enum[0]) ?? 'demo';
+      queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(val))}`);
+    }
+  }
+  const qs = queryParts.length ? `?${queryParts.join('&')}` : '';
+
+  const parts = ['curl'];
+  if (rt.mode === 'sse') parts.push('-N');
+  parts.push('-X', method, `'${dataOrigin}${samplePath}${qs}'`);
+
+  const headers = {};
+  for (const [k, v] of Object.entries(rt.match?.headers || {})) {
+    headers[k] = v === '*' ? 'demo-value' : v;
+  }
+  for (const [k, rule] of Object.entries(rt.request?.headers || {})) {
+    if (!(k in headers)) headers[k] = rule.default ? String(rule.default) : 'demo-key-1234';
+  }
+  if (rt.scenario) headers['X-Mock-Scenario'] = rt.scenario;
+
+  const sampleBody = {};
+  for (const [dotPath, rule] of Object.entries(rt.request?.body || {})) {
+    const segs = dotPath.split('.');
+    let cur = sampleBody;
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (!cur[segs[i]] || typeof cur[segs[i]] !== 'object') cur[segs[i]] = {};
+      cur = cur[segs[i]];
+    }
+    let val = rule.default ?? (Array.isArray(rule.enum) && rule.enum[0]);
+    if (val === undefined) {
+      if (rule.type === 'integer') val = rule.min ?? 100;
+      else if (rule.type === 'number') val = rule.min ?? 1.5;
+      else if (rule.type === 'boolean') val = true;
+      else if (rule.type === 'array') val = ['item'];
+      else if (rule.type === 'object') val = {};
+      else if (rule.format === 'email') val = 'user@example.com';
+      else if (rule.format === 'uri') val = 'https://example.com/callback';
+      else if (rule.format === 'uuid') val = '550e8400-e29b-41d4-a716-446655440000';
+      else val = 'example';
+    }
+    cur[segs[segs.length - 1]] = val;
+  }
+  for (const [k, v] of Object.entries(rt.match?.body_json || {})) {
+    sampleBody[k] = v;
+  }
+
+  if (Object.keys(sampleBody).length > 0 && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'application/json';
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    parts.push('-H', `'${k}: ${v}'`);
+  }
+  if (Object.keys(sampleBody).length > 0) {
+    parts.push('-d', `'${JSON.stringify(sampleBody)}'`);
+  }
+  return parts.join(' ');
 }
 
 function closeDrawer() {
@@ -717,6 +930,7 @@ function switchSubtab(name) {
   $$('.subtab').forEach((b) => b.classList.toggle('active', b.dataset.subtab === name));
   $$('.subpanel').forEach((p) => p.classList.toggle('active', p.id === `subpanel-${name}`));
   if (name === 'flow') renderFlowDiagram();
+  if (name === 'markdown') syncMarkdownFromForm(false);
 }
 
 // --- SSE Live Stream ---
@@ -879,6 +1093,25 @@ $('#btn-export-openapi')?.addEventListener('click', async () => {
 $('#btn-new-route').addEventListener('click', () => openDrawer(null, '', null, 'form'));
 $('#btn-close-drawer').addEventListener('click', closeDrawer);
 
+$('#btn-help')?.addEventListener('click', () => $('#help-backdrop').classList.remove('hidden'));
+$('#btn-close-help')?.addEventListener('click', () => $('#help-backdrop').classList.add('hidden'));
+
+$('#subpanel-form')?.addEventListener('input', () => { state.formDirty = true; });
+$('#subpanel-form')?.addEventListener('change', () => { state.formDirty = true; });
+$('#btn-sync-md')?.addEventListener('click', () => syncMarkdownFromForm(true));
+
+$('#template-bar')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-tpl]');
+  if (!btn) return;
+  const tpl = ROUTE_TEMPLATES[btn.dataset.tpl];
+  if (!tpl) return;
+  populateFormFromRoute(tpl, '');
+  state.formDirty = true;
+  await syncMarkdownFromForm(true);
+  if (state.activeSubtab === 'flow') renderFlowDiagram();
+  toast(`Loaded "${btn.textContent.trim()}" template`);
+});
+
 $('#btn-add-step').addEventListener('click', () => {
   state.editingChain.push({ id: `step_${state.editingChain.length + 1}`, name: 'Webhook step', method: 'POST', url: '', delay: '', when: '' });
   renderChainStepsEditor();
@@ -927,6 +1160,27 @@ $('#btn-save-route').addEventListener('click', async () => {
 });
 
 $('#routes-list').addEventListener('click', async (e) => {
+  const ob = e.target.closest('[data-onboard]');
+  if (ob) {
+    const act = ob.dataset.onboard;
+    if (act === 'new-json') {
+      openDrawer(null, '', null, 'form');
+      populateFormFromRoute(ROUTE_TEMPLATES.json, '');
+      state.formDirty = true;
+      await syncMarkdownFromForm(true);
+    } else if (act === 'new-chain') {
+      openDrawer(null, '', null, 'form');
+      populateFormFromRoute(ROUTE_TEMPLATES.chain, '');
+      state.formDirty = true;
+      await syncMarkdownFromForm(true);
+    } else if (act === 'upload-scenario') {
+      $('#btn-upload-scenario').click();
+    } else if (act === 'help') {
+      $('#help-backdrop').classList.remove('hidden');
+    }
+    return;
+  }
+
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
   const row = btn.closest('.route-row');
@@ -953,6 +1207,11 @@ $('#routes-list').addEventListener('click', async (e) => {
       await api(`/routes/${id}`, { method: 'DELETE' });
       toast(`Deleted runtime route "${id}"`);
       await refreshAll();
+    } else if (act === 'copy-curl') {
+      const detail = await api(`/routes/${id}`);
+      const cmd = buildCurlCommand(detail.route);
+      await navigator.clipboard.writeText(cmd);
+      toast(`Copied curl for "${id}" to clipboard`);
     } else if (act === 'export') {
       const md = await api(`/routes/${id}/export`);
       await navigator.clipboard.writeText(md);
@@ -1158,7 +1417,46 @@ $('#btn-clear-events').addEventListener('click', async () => {
   $('#event-detail').innerHTML = `<div class="empty-state">Events cleared.</div>`;
 });
 
+function selectTab(tabName) {
+  $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === tabName));
+  $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
+}
+
+async function applyHashView() {
+  const raw = (window.location.hash || '').replace(/^#/, '');
+  if (!raw) return;
+  const params = new URLSearchParams(raw);
+  if (params.get('tab')) {
+    selectTab(params.get('tab'));
+    if (params.get('tab') === 'inspector' && state.events.length > 0 && !state.selectedEventId) {
+      state.selectedEventId = state.events[0].id;
+      renderEvents();
+    }
+  }
+  if (params.get('flow')) {
+    const detail = await api(`/routes/${params.get('flow')}`);
+    openDrawer(detail.route, detail.markdown, detail.original, 'flow');
+  } else if (params.get('edit')) {
+    const detail = await api(`/routes/${params.get('edit')}`);
+    openDrawer(detail.route, detail.markdown, detail.original, params.get('subtab') || 'form');
+  } else if (params.get('new')) {
+    const tplKey = params.get('new');
+    openDrawer(null, '', null, params.get('subtab') || 'form');
+    if (ROUTE_TEMPLATES[tplKey]) {
+      populateFormFromRoute(ROUTE_TEMPLATES[tplKey], '');
+      state.formDirty = true;
+      await syncMarkdownFromForm(true);
+    }
+  } else if (params.get('help') === '1') {
+    $('#help-backdrop').classList.remove('hidden');
+  } else if (params.get('upload') === '1') {
+    selectTab('scenarios');
+    $('#import-scenario-backdrop').classList.remove('hidden');
+  }
+}
+
 refreshAll()
+  .then(() => applyHashView().catch(() => {}))
   .then(connectSSE)
   .catch((err) => {
     if (err.status !== 401) toast(`Init error: ${err.message}`);
