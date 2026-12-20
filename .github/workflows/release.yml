@@ -18,6 +18,9 @@ permissions:
   contents: write
   packages: write
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   resolve-tag:
     name: Resolve Release Tag
