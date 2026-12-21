@@ -23,6 +23,8 @@ Before proposing changes or writing code, consult [`specs/README.md`](./specs/RE
 - [`specs/05-admin-api.md`](./specs/05-admin-api.md) — complete HTTP contract for the Admin API (`/_admin/*`).
 - [`specs/06-web-ui.md`](./specs/06-web-ui.md) — embedded Web UI (`embed.FS`), Form/Markdown editor, Visual Flow Diagram, and Live Inspector.
 - [`docs/usage.md`](./docs/usage.md) — practical usage guide (CLI, API, browser UI, scenarios, deploy).
+- [`skills/mockway/SKILL.md`](./skills/mockway/SKILL.md) — open Agent Skill for AI agents *using* `mockway` (also embedded into the binary via `docs_embed.go` for `mockway docs` and `mockway skill`).
+- [`llms.txt`](./llms.txt) — curated AI documentation index pointing only to stable docs (**must never reference WIP specs** such as `specs/07-planned-features.md`).
 - [`examples/mocks/`](./examples/mocks/) — real mock and scenario examples. **Every file here must remain valid according to `specs/03-markdown-dsl.md`.**
 
 ## Architectural Invariants
@@ -56,7 +58,9 @@ Preserve these invariants across all changes:
 
 - **Stdlib first**: prefer `net/http` (Go 1.22+ ServeMux patterns), `encoding/json`, `log/slog`, `embed`. Keep third-party dependencies minimal and well-justified (e.g., YAML parser, `expr-lang/expr`, OpenTelemetry Go SDK, file watcher).
 - **Package responsibilities**:
-  - `cmd/mockway/` — CLI (`serve`, `validate`, `list`), flags/env wiring, graceful shutdown.
+  - `cmd/mockway/` — CLI (`serve`, `run`, `healthcheck`, `wait`, `validate`, `list`, `import`, `export`, `docs`, `skill`, `version`), flags/env wiring, graceful shutdown.
+  - `docs_embed.go` (root `package mockway`) — `//go:embed` filesystem bundling `llms.txt`, `skills/mockway/SKILL.md`, `docs/mock-language.md`, `docs/usage.md`, and `specs/05-admin-api.md` into the static binary.
+  - `internal/docs/` — offline embedded docs catalog (`mockway docs`) and Agent Skill installer (`mockway skill`).
   - `internal/domain/` — pure domain types (`Route`, `Scenario`, `ChainStep`, `Event`, `AuditEvent`, `Config`).
   - `internal/parser/` — `.md` parser & serializer ↔ `domain.Route`, plus `_config.yaml` loader.
   - `internal/template/` — `{{...}}` template engine (JSON-aware interpolation + helpers).
@@ -80,6 +84,6 @@ Preserve these invariants across all changes:
 ## Contribution Workflow
 
 1. All repository documentation, code, comments, identifiers, and examples must be written in **English**.
-2. If a change alters the `.md` DSL, Admin API contract, logging/OTEL schema, or layer/scenario semantics, update the corresponding document in **`specs/` first** (plus `docs/usage.md` and `examples/mocks/` if applicable).
+2. If a change alters the `.md` DSL, CLI commands/flags, Admin API contract, logging/OTEL schema, or layer/scenario semantics, update the corresponding document in **`specs/` first** (plus `docs/usage.md`, `skills/mockway/SKILL.md`, `llms.txt`, and `examples/mocks/` as applicable so embedded binary docs stay in sync).
 3. Keep commits focused by package/feature.
 4. Never commit real credentials, tokens, or private internal hostnames in examples or tests.

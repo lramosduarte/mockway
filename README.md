@@ -84,6 +84,27 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 - **Full observability + OpenTelemetry (OTEL)**: native W3C Trace Context/Baggage propagation across proxy and async chains, structured `log/slog` logs with `trace_id`/`span_id`, live SSE Inspector, optional JSONL sink, and optional OTLP export.
 - **AI Agent friendly (`llms.txt`, Agent Skill & offline `mockway docs`)**: ships a curated [`llms.txt`](./llms.txt) index, an open Agent Skill ([`skills/mockway/SKILL.md`](./skills/mockway/SKILL.md)), and version-matched offline documentation embedded right inside the binary (`mockway docs`, `mockway skill install`).
 
+## AI Agents (Skill & Offline Docs)
+
+Using Claude Code, Antigravity/Gemini, Codex, or Cursor in another project? Install the open **Agent Skill** or read version-matched docs directly from the binary — no internet required:
+
+```bash
+# Install the Agent Skill into your project (.agents/skills/mockway/SKILL.md)
+mockway skill install
+
+# Or install globally for specific / all supported agents
+mockway skill install --target claude,gemini --global
+mockway skill install --target all --global
+
+# Print offline embedded docs directly from the installed binary
+mockway docs          # concise Agent Skill / quick reference (default)
+mockway docs dsl      # .md Mock Language Cookbook & Cheat Sheet
+mockway docs cli      # CLI, Admin API & Deployment Guide
+mockway docs api      # Complete /_admin/* HTTP contract
+```
+
+Web-enabled agents, Context7, and IDE `@Docs` can also ingest [`llms.txt`](./llms.txt) directly.
+
 ## Documentation
 
 ### User Guides
@@ -92,7 +113,7 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 | [**Mock Language Guide (`.md` Cookbook)**](./docs/mock-language.md) | Copy-paste recipes for writing `.md` mocks: matching, `when`, `{{...}}` templates, `## Request`, `## Response`, `## Stream`, `## Chain`, and a 1-page cheat sheet |
 | [**Embedded Web UI Guide**](./docs/web-ui.md) | Visual walkthrough (with screenshots) of Routes, starter templates, Visual Flow Preview, Scenario `.md`/`.zip` uploads, Live Inspector, and `? DSL Help` |
 | [**Examples Walkthrough**](./examples/README.md) | Every ready-to-run file in `examples/mocks/` paired with exact `curl` / `hurl` / WebSocket commands |
-| [**CLI, Admin API & Deployment Guide**](./docs/usage.md) | CLI subcommands (`serve`, `run`, `healthcheck`, `wait`, `validate`, `import`/`export`), Admin API workflows, `--state-db` SQLite, CI/GitHub Actions, Docker/K8s single-port deployment, auth, and OTEL |
+| [**CLI, Admin API & Deployment Guide**](./docs/usage.md) | CLI subcommands (`serve`, `run`, `healthcheck`, `wait`, `validate`, `import`/`export`, `docs`, `skill`), Admin API workflows, `--state-db` SQLite, CI/GitHub Actions, Docker/K8s single-port deployment, auth, and OTEL |
 
 ### Technical Specifications & Project Info
 | Document | Contents |
@@ -100,7 +121,7 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 | [`skills/mockway/SKILL.md`](./skills/mockway/SKILL.md) | Open Agent Skill for Claude Code, Antigravity/Gemini, Codex, and Cursor (also offline via `mockway docs` & `mockway skill install`) |
 | [`llms.txt`](./llms.txt) | Curated AI documentation index pointing exclusively to stable DSL, CLI, and Admin API references |
 | [`specs/README.md`](./specs/README.md) | Normative specifications (`01-architecture` through `06-web-ui`) + WIP planned features (`07-planned-features.md`) |
-| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.5.0`) |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.6.0`) |
 | [`AGENTS.md`](./AGENTS.md) | Architecture invariants and contribution guidelines |
 
 ## License

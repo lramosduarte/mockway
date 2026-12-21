@@ -2,6 +2,16 @@
 
 All notable changes to **mockway** are documented in this file.
 
+## [0.6.0] - 2026-12-21
+
+### Added
+- **Curated `llms.txt` AI documentation index**: added `llms.txt` at the repository root pointing web-enabled AI agents, Context7, and IDE `@Docs` exclusively to stable DSL, CLI, and Admin API references (excluding WIP proposals in `specs/07-planned-features.md`).
+- **Open Agent Skill (`skills/mockway/SKILL.md`)**: published a concise, operational Agent Skill compatible with Claude Code, Antigravity/Gemini CLI, Codex, and Cursor covering the `.md` mock DSL, JSON-aware templates, `when` expressions, layer precedence, CLI workflows, Admin API essentials, and mandatory `mockway validate --strict` verification.
+- **Offline embedded docs & skill installer (`mockway docs` / `mockway skill`)**: embedded `llms.txt`, `skills/mockway/SKILL.md`, `docs/mock-language.md`, `docs/usage.md`, and `specs/05-admin-api.md` directly into the static Go binary via `//go:embed` (`docs_embed.go` + `internal/docs`):
+  - `mockway docs [skill|dsl|cli|api|llms|all]` and `mockway docs --list` print offline, version-matched Markdown documentation directly to `stdout`.
+  - `mockway skill [print]` and `mockway skill install [--target agents|claude|gemini|codex|cursor|all] [--global] [--dir .] [--out <path>] [--force] [--dry-run]` install `SKILL.md` into project or user agent skill directories with idempotent overwrite protection.
+  - Advertised both commands directly in `mockway --help` for zero-setup agent self-discovery.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added
