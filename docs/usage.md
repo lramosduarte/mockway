@@ -617,3 +617,30 @@ mockway wait --tcp 127.0.0.1:4000 --timeout 15s
 ### Ephemeral Ports & `--addr-file`
 
 Pass `--port 0 --addr-file /tmp/mockway-addrs.json` to let the OS assign free ports and atomically write the resolved `data_url`, `admin_url`, `health_url`, and `ready_url` JSON file (automatically removed on graceful shutdown).
+
+---
+
+## 15. AI Agents: Offline Embedded Docs, Agent Skill & `llms.txt`
+
+Every **mockway** binary embeds its canonical operational documentation and Agent Skill (`SKILL.md`) via `//go:embed`, so AI coding agents (Claude Code, Antigravity/Gemini, Codex, Cursor, etc.) working in *other* repositories can learn the exact syntax for the installed version completely offline:
+
+```bash
+# Print the concise AI Agent Skill / quick reference (default topic)
+mockway docs
+
+# Print a specific offline reference
+mockway docs dsl       # Mock Language Cookbook & Cheat Sheet
+mockway docs cli       # CLI, Admin API & Deployment Guide
+mockway docs api       # Complete /_admin/* HTTP contract
+mockway docs llms      # Curated llms.txt index
+mockway docs all       # Combined skill + dsl + cli + api
+mockway docs --list    # List all embedded topics
+
+# Install the open Agent Skill (SKILL.md) into a project or user home directory
+mockway skill install                          # writes .agents/skills/mockway/SKILL.md
+mockway skill install --target claude,gemini   # targets specific agents
+mockway skill install --target all --global    # installs globally for all supported agents
+mockway skill install --out ./my-skills/mockway --force
+```
+
+For web-enabled agents, Context7, or IDE `@Docs`, the repository root also ships [`llms.txt`](../llms.txt), indexing only stable DSL, CLI, and Admin API references (excluding WIP proposals).

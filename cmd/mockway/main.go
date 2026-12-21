@@ -48,6 +48,10 @@ func main() {
 		err = runImport(args)
 	case "export":
 		err = runExport(args)
+	case "docs":
+		err = runDocs(args)
+	case "skill":
+		err = runSkill(args)
 	case "version", "--version", "-v":
 		fmt.Println("mockway", admin.Version)
 		return
@@ -85,6 +89,8 @@ Usage:
   mockway import hurl [flags]      Import a Hurl (.hurl) file into Markdown mock(s) + ## Chain
   mockway export openapi [flags]   Export Markdown mocks into an OpenAPI 3.1 spec
   mockway export hurl [flags]      Export Markdown mocks (or a single route) into one .hurl file
+  mockway docs [topic]             Print offline embedded docs (skill, dsl, cli, api, llms, all)
+  mockway skill [print|install]    Print or install the embedded AI Agent Skill (SKILL.md)
   mockway version                  Print version`)
 }
 

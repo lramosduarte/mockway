@@ -82,6 +82,7 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 - **Selective proxy / bypass & Record → Mock**: flip any route between `mock`, `proxy`, or `off`, bypass per request with `X-Mock-Bypass: true`, or promote real proxied calls into mocks in one click.
 - **Ephemeral, local testing & CI execution mode**: run tests against a zero-boilerplate in-process mock (`mockway run --mocks ./mocks --scenario <name> --dump-events-on-fail events.jsonl -- go test ./...`), disable UI/Admin at runtime (`--no-ui`, `--no-admin`, `--ephemeral`/`--ci`), load flat `.md` dirs / single files / `.zip` bundles (`--scenario-file`), probe `distroless` containers natively (`mockway healthcheck`/`wait`, `/_admin/health`, `/_admin/ready`), and synchronize async webhooks deterministically (`POST /_admin/chains/wait`).
 - **Full observability + OpenTelemetry (OTEL)**: native W3C Trace Context/Baggage propagation across proxy and async chains, structured `log/slog` logs with `trace_id`/`span_id`, live SSE Inspector, optional JSONL sink, and optional OTLP export.
+- **AI Agent friendly (`llms.txt`, Agent Skill & offline `mockway docs`)**: ships a curated [`llms.txt`](./llms.txt) index, an open Agent Skill ([`skills/mockway/SKILL.md`](./skills/mockway/SKILL.md)), and version-matched offline documentation embedded right inside the binary (`mockway docs`, `mockway skill install`).
 
 ## Documentation
 
@@ -96,6 +97,8 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 ### Technical Specifications & Project Info
 | Document | Contents |
 | --- | --- |
+| [`skills/mockway/SKILL.md`](./skills/mockway/SKILL.md) | Open Agent Skill for Claude Code, Antigravity/Gemini, Codex, and Cursor (also offline via `mockway docs` & `mockway skill install`) |
+| [`llms.txt`](./llms.txt) | Curated AI documentation index pointing exclusively to stable DSL, CLI, and Admin API references |
 | [`specs/README.md`](./specs/README.md) | Normative specifications (`01-architecture` through `06-web-ui`) + WIP planned features (`07-planned-features.md`) |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.5.0`) |
 | [`AGENTS.md`](./AGENTS.md) | Architecture invariants and contribution guidelines |

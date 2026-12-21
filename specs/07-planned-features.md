@@ -361,15 +361,15 @@ This proposal splits AI agent ergonomics into **two immediate deliverables** (`l
 
 ---
 
-### 3.2 Planned Next Sequence
+### 3.2 Implemented Discoverability Deliverables
 
-#### 3.2.1 Curated `llms.txt` Index (`Planned — Next`)
+#### 3.2.1 Curated `llms.txt` Index (`Implemented`)
 Add a concise, curated `llms.txt` at the repository root following the `llms.txt` convention:
 - Summarizes what **mockway** is and its core concepts in a few lines.
 - Links directly to stable, user-facing reference documents (`docs/mock-language.md`, `docs/usage.md`, `docs/web-ui.md`, `examples/README.md`, `specs/03-markdown-dsl.md`, `specs/05-admin-api.md`, and `skills/mockway/SKILL.md`).
 - **Explicitly excludes WIP specs** (such as `specs/07-planned-features.md`) so external agents, Context7, and IDE `@Docs` never suggest unimplemented features.
 
-#### 3.2.2 Agent Skill (`SKILL.md`) & Embedded Binary Docs (`mockway docs` / `mockway skill`) (`Planned — Next`)
+#### 3.2.2 Agent Skill (`SKILL.md`) & Embedded Binary Docs (`mockway docs` / `mockway skill`) (`Implemented`)
 Provide a single source of truth for **using** `mockway` that works both from the repository and offline from any installed binary:
 1. **Open Agent Skill (`skills/mockway/SKILL.md`)**:
    - Compatible with Claude Code, Antigravity/Gemini CLI, Codex, Cursor, and `npx skills add`.
@@ -405,6 +405,6 @@ Future standalone feature proposals can be added below as independent sections (
 
 - *(Proposed)* **Visual Scenario Request Graph & Flow Preview** — Section 1 above (`WIP — Under Review`).
 - *(Implemented)* **Ephemeral, Local Testing & CI Execution Mode** — Section 2 above (promoted to `01-architecture.md`, `04-chain-and-proxy.md`, and `05-admin-api.md`).
-- *(Planned — Next)* **AI Agent Discoverability: `llms.txt` + Agent Skill (`SKILL.md`) & Embedded Docs (`mockway docs` / `mockway skill`)** — Section 3.2 above.
+- *(Implemented)* **AI Agent Discoverability: `llms.txt` + Agent Skill (`SKILL.md`) & Embedded Docs (`mockway docs` / `mockway skill`)** — Section 3.2 above (promoted to `01-architecture.md`, `llms.txt`, `skills/mockway/SKILL.md`, `docs_embed.go`, `internal/docs`, and `docs/usage.md`).
 - *(Deferred — Future Next Step)* **AI Agent Runtime Control: MCP Server (`mockway mcp`)** — Section 3.3 above.
 - *(Idea)* **Live Trace Replay & Diff in Graph View** — overlay captured Inspector traces onto the scenario graph to compare expected vs actual path/status/chain execution.

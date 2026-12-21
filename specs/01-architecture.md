@@ -110,8 +110,10 @@ For interactive debugging, all events (including full headers, bodies, and step-
 mockway/
 ├── cmd/
 │   └── mockway/
-│       └── main.go              # CLI subcommands (serve, validate, list, import, export, version), flags, wiring, graceful shutdown
+│       └── main.go              # CLI subcommands (serve, run, healthcheck, wait, validate, list, import, export, docs, skill, version), flags, wiring, graceful shutdown
+├── docs_embed.go                # Root //go:embed FS bundling llms.txt, SKILL.md, docs, and Admin API spec into the binary
 ├── internal/
+│   ├── docs/                    # Offline embedded docs catalog (`mockway docs`) & Agent Skill installer (`mockway skill`)
 │   ├── domain/                  # Pure models (Route, Match, RequestSpec, Response, StreamSpec, ChainStep, Scenario, Event, AuditEvent, Config)
 │   ├── parser/                  # .md parser & serializer ↔ domain.Route + _config.yaml loader
 │   ├── validator/               # Runtime ## Request contract validator (strict/warn/off)
@@ -134,7 +136,9 @@ mockway/
 │   └── ui/                      # Embedded HTML/CSS/JS assets via //go:embed
 ├── specs/                       # Normative specifications (this directory)
 ├── docs/                        # Practical user guide
+├── skills/mockway/SKILL.md      # Open Agent Skill (also embedded in the binary via docs_embed.go)
 ├── examples/mocks/              # Working examples validated in CI
+├── llms.txt                     # Curated AI documentation index (stable docs only)
 ├── AGENTS.md
 └── README.md
 ```
@@ -186,6 +190,11 @@ mockway import hurl --input ./flow.hurl --out ./mocks [--mode chain|routes] [--r
 # 6. Export Markdown mocks into an OpenAPI 3.1 document or a single Hurl (.hurl) file
 mockway export openapi --mocks ./mocks [--out ./openapi.yaml] [--format yaml|json] [--include-scenarios] [--title "Mockway API"]
 mockway export hurl --mocks ./mocks [--route <id>] [--out ./flow.hurl] [--base-url http://localhost:4000] [--scenario <name>]
+
+# 7. Print offline embedded docs or install the AI Agent Skill (SKILL.md)
+mockway docs [skill|dsl|cli|api|llms|all] [--list]
+mockway skill [print]
+mockway skill install [--target agents|claude|gemini|codex|cursor|all] [--global] [--dir .] [--out <path>] [--force] [--dry-run]
 ```
 
 ### Flags & Environment Variables (`serve`)
@@ -297,6 +306,6 @@ EXPOSE 8080
 Instead of numbered phases, upcoming capabilities are tracked as standalone design proposals in [`07-planned-features.md`](./07-planned-features.md):
 - [ ] **Visual Scenario Request Graph & Flow Preview** (`WIP — Under Review`) — scenario-wide & effective topology graph (Mermaid / interactive SVG) showing overrides, `## Request` gates, `proxy`/`sse`/`ws`, and `## Chain` branches.
 - [x] **Ephemeral, Local Testing & CI Execution Mode** (`v0.5`) — `--no-ui`/`--no-admin`, `net.Listen` + `--port 0`/`--addr-file`, `mockway run`, `distroless`-friendly `healthcheck`/`wait` + `/_admin/health` & `/_admin/ready`, flat/single-file/ZIP fixture & `--scenario-file` loading, race-free `POST /_admin/chains/wait`, and `--ephemeral`/`--ci` operational defaults.
-- [ ] **AI Agent Discoverability — `llms.txt` Index** (`Planned — Next`) — curated `llms.txt` at the repository root indexing stable DSL, CLI, and Admin API documentation (explicitly excluding WIP specs) for web-enabled agents, Context7, and IDE `@Docs`.
-- [ ] **AI Agent Discoverability — Agent Skill (`SKILL.md`) & Embedded Offline Docs (`mockway docs` / `mockway skill`)** (`Planned — Next`) — open Agent Skills package (`skills/mockway/SKILL.md`) embedded into the Go binary via `//go:embed`, exposing offline version-matched `mockway docs` and `mockway skill` CLI commands advertised in `mockway --help`.
+- [x] **AI Agent Discoverability — `llms.txt` Index** — curated [`llms.txt`](../llms.txt) at the repository root indexing stable DSL, CLI, and Admin API documentation (explicitly excluding WIP specs) for web-enabled agents, Context7, and IDE `@Docs`.
+- [x] **AI Agent Discoverability — Agent Skill (`SKILL.md`) & Embedded Offline Docs (`mockway docs` / `mockway skill`)** — open Agent Skills package ([`skills/mockway/SKILL.md`](../skills/mockway/SKILL.md)) embedded into the Go binary via `//go:embed` (`docs_embed.go` + `internal/docs`), exposing offline version-matched `mockway docs` and `mockway skill` CLI commands advertised in `mockway --help`.
 - [ ] **AI Agent Runtime Control — MCP Server (`mockway mcp`)** (`Deferred — Future Next Step`) — optional stdio Model Context Protocol server wrapping the Admin API (`/_admin/*`) for live route overrides, scenario switching, Inspector debugging, chain replay, and Record → Mock on local or remote instances (deferred; not scheduled for immediate implementation).
