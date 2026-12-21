@@ -349,10 +349,62 @@ mockway run \
 
 ---
 
-## 3. Backlog Queue (`WIP — Under Review`)
+## 3. AI Agent Discoverability & Tooling (`llms.txt`, Agent Skill + Embedded Docs, and Deferred MCP)
+
+### 3.1 Problem & Motivation
+**mockway** already ships rich contributor documentation (`AGENTS.md`, `specs/`, `docs/`, `examples/`), which works well for AI agents operating *inside* the `mockway` repository. However, when an AI coding agent (Claude Code, Antigravity/Gemini CLI, Codex, Cursor, etc.) is asked to **use `mockway` from another project**—where only the compiled `mockway` binary, a Docker container, or web search is available—several discoverability gaps appear:
+- `AGENTS.md` targets Go contributors rather than `.md` DSL / CLI / Admin API users, and is not shipped with the binary.
+- `mockway --help` lists subcommands only, without exposing the `.md` mock language syntax or Admin API contract offline.
+- Web crawlers and documentation indexers lack a curated entry point (`llms.txt`) and risk indexing WIP proposals (`specs/07-planned-features.md`), causing agents to hallucinate unimplemented flags or DSL fields.
+
+This proposal splits AI agent ergonomics into **two immediate deliverables** (`llms.txt` + Agent Skill & embedded binary docs) and **one deferred future next step** (`mockway mcp`).
+
+---
+
+### 3.2 Planned Next Sequence
+
+#### 3.2.1 Curated `llms.txt` Index (`Planned — Next`)
+Add a concise, curated `llms.txt` at the repository root following the `llms.txt` convention:
+- Summarizes what **mockway** is and its core concepts in a few lines.
+- Links directly to stable, user-facing reference documents (`docs/mock-language.md`, `docs/usage.md`, `docs/web-ui.md`, `examples/README.md`, `specs/03-markdown-dsl.md`, `specs/05-admin-api.md`, and `skills/mockway/SKILL.md`).
+- **Explicitly excludes WIP specs** (such as `specs/07-planned-features.md`) so external agents, Context7, and IDE `@Docs` never suggest unimplemented features.
+
+#### 3.2.2 Agent Skill (`SKILL.md`) & Embedded Binary Docs (`mockway docs` / `mockway skill`) (`Planned — Next`)
+Provide a single source of truth for **using** `mockway` that works both from the repository and offline from any installed binary:
+1. **Open Agent Skill (`skills/mockway/SKILL.md`)**:
+   - Compatible with Claude Code, Antigravity/Gemini CLI, Codex, Cursor, and `npx skills add`.
+   - Focused strictly on **practical usage**: `.md` frontmatter and sections (`## Request`, `## Response`, `## Stream`, `## Chain`), `{{...}}` templates, `when` expressions, layered precedence, scenarios, CLI workflows (`serve`, `run`, `validate`, `import`/`export`), Admin API essentials, and the golden rule of always running `mockway validate --strict` after writing or editing mocks.
+2. **Embedded into the single binary via `//go:embed`**:
+   - Keeps `CGO_ENABLED=0` and zero external dependencies intact while guaranteeing documentation always matches the exact installed binary version, even in air-gapped or container environments.
+   - **`mockway docs [topic]`**: prints Markdown reference docs (`dsl`, `cli`, `api`, `skill`, or `all`) to `stdout`.
+   - **`mockway skill [print|install]`**: prints the embedded `SKILL.md` or installs it directly into standard project/user skill paths (e.g., `.agents/skills/mockway/`, `.claude/skills/mockway/`, `~/.gemini/config/skills/mockway/`) without requiring Node/npm.
+   - **Self-discovery via `mockway --help`**: prominently mentions `mockway docs` and `mockway skill` in top-level CLI help so even an agent without the skill installed discovers them on its first `--help` call.
+
+---
+
+### 3.3 Deferred Future Next Step — Live Runtime MCP Server (`mockway mcp`)
+> **Status:** `Deferred — Future Next Step` (intentionally not implemented in the initial sequence)
+
+While `llms.txt` + Agent Skill + `mockway docs` cover authoring `.md` files, running `mockway validate`, and CI/local workflows with minimal context overhead, a future **`mockway mcp`** subcommand (stdio Model Context Protocol server backed by the Admin API) can unlock **live runtime operation** on local or remote instances (`--admin-url`, `--admin-token`):
+- **Live Inspector debugging**: query `traffic`, `chain`, and `audit` events by `trace_id` / route / status without shelling out to `curl` + `jq`.
+- **Typed runtime mutations**: create ephemeral overrides (`times`/`ttl`), toggle route modes (`mock`/`proxy`/`off`), switch active scenarios, and reset runtime state with JSON Schema validation.
+- **Chain replay & Record → Mock**: replay failed webhook steps (`from_step`, `skip_delay`) and promote captured proxy traffic directly into exportable Markdown routes.
+- **Remote / shell-less environments**: safely operate shared QA instances from MCP-capable clients (including optional read-only mode).
+
+---
+
+### 3.4 Affected Specs & Packages (When Approved)
+- **Immediate sequence (`llms.txt` + Skill/Docs)**: `llms.txt`, `skills/mockway/SKILL.md`, `internal/docs/` (or embedded assets package), `cmd/mockway/main.go`, `specs/01-architecture.md`, `README.md`, `docs/usage.md`.
+- **Deferred (`mockway mcp`)**: `internal/mcp/`, `cmd/mockway/main.go`, `specs/01-architecture.md`, `specs/05-admin-api.md`.
+
+---
+
+## 4. Backlog Queue (`WIP — Under Review`)
 
 Future standalone feature proposals can be added below as independent sections (with problem statement, API/DSL impact, and acceptance checklist) before moving into the normative specs (`01`–`06`):
 
 - *(Proposed)* **Visual Scenario Request Graph & Flow Preview** — Section 1 above (`WIP — Under Review`).
 - *(Implemented)* **Ephemeral, Local Testing & CI Execution Mode** — Section 2 above (promoted to `01-architecture.md`, `04-chain-and-proxy.md`, and `05-admin-api.md`).
+- *(Planned — Next)* **AI Agent Discoverability: `llms.txt` + Agent Skill (`SKILL.md`) & Embedded Docs (`mockway docs` / `mockway skill`)** — Section 3.2 above.
+- *(Deferred — Future Next Step)* **AI Agent Runtime Control: MCP Server (`mockway mcp`)** — Section 3.3 above.
 - *(Idea)* **Live Trace Replay & Diff in Graph View** — overlay captured Inspector traces onto the scenario graph to compare expected vs actual path/status/chain execution.
