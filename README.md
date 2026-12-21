@@ -80,6 +80,7 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 - **Chained webhooks (`## Chain`)**: respond immediately and execute sequential async HTTP callbacks with delays, conditional `when` branches, retries, auth (`bearer`, `basic`, `api-key`, `hmac-sha256`, named presets), and data chaining (`{{steps.auth.body.access_token}}`).
 - **Mocked SSE & WebSocket streams (`mode: sse` / `mode: ws`)**: stream templated Server-Sent Events and interactive WebSocket hooks (`on_connect`, `on_message`, `echo`, heartbeats) with graceful shutdown and Inspector transcripts.
 - **Selective proxy / bypass & Record → Mock**: flip any route between `mock`, `proxy`, or `off`, bypass per request with `X-Mock-Bypass: true`, or promote real proxied calls into mocks in one click.
+- **Ephemeral, local testing & CI execution mode**: run tests against a zero-boilerplate in-process mock (`mockway run --mocks ./mocks --scenario <name> --dump-events-on-fail events.jsonl -- go test ./...`), disable UI/Admin at runtime (`--no-ui`, `--no-admin`, `--ephemeral`/`--ci`), load flat `.md` dirs / single files / `.zip` bundles (`--scenario-file`), probe `distroless` containers natively (`mockway healthcheck`/`wait`, `/_admin/health`, `/_admin/ready`), and synchronize async webhooks deterministically (`POST /_admin/chains/wait`).
 - **Full observability + OpenTelemetry (OTEL)**: native W3C Trace Context/Baggage propagation across proxy and async chains, structured `log/slog` logs with `trace_id`/`span_id`, live SSE Inspector, optional JSONL sink, and optional OTLP export.
 
 ## Documentation
@@ -90,13 +91,13 @@ curl -X POST http://localhost:4000/v1/orders/cus_42 \
 | [**Mock Language Guide (`.md` Cookbook)**](./docs/mock-language.md) | Copy-paste recipes for writing `.md` mocks: matching, `when`, `{{...}}` templates, `## Request`, `## Response`, `## Stream`, `## Chain`, and a 1-page cheat sheet |
 | [**Embedded Web UI Guide**](./docs/web-ui.md) | Visual walkthrough (with screenshots) of Routes, starter templates, Visual Flow Preview, Scenario `.md`/`.zip` uploads, Live Inspector, and `? DSL Help` |
 | [**Examples Walkthrough**](./examples/README.md) | Every ready-to-run file in `examples/mocks/` paired with exact `curl` / `hurl` / WebSocket commands |
-| [**CLI, Admin API & Deployment Guide**](./docs/usage.md) | CLI subcommands (`serve`, `validate`, `import`/`export`), Admin API workflows, `--state-db` SQLite, Docker/K8s single-port deployment, auth, and OTEL |
+| [**CLI, Admin API & Deployment Guide**](./docs/usage.md) | CLI subcommands (`serve`, `run`, `healthcheck`, `wait`, `validate`, `import`/`export`), Admin API workflows, `--state-db` SQLite, CI/GitHub Actions, Docker/K8s single-port deployment, auth, and OTEL |
 
 ### Technical Specifications & Project Info
 | Document | Contents |
 | --- | --- |
 | [`specs/README.md`](./specs/README.md) | Normative specifications (`01-architecture` through `06-web-ui`) + WIP planned features (`07-planned-features.md`) |
-| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.4.0`) |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Release history (`0.0.0` → `0.5.0`) |
 | [`AGENTS.md`](./AGENTS.md) | Architecture invariants and contribution guidelines |
 
 ## License

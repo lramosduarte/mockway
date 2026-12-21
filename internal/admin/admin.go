@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	Version         = "0.3.0"
+	Version         = "0.5.0"
 	adminCookieName = "mockway_admin_token"
 )
 

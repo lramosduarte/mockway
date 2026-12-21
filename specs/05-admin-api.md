@@ -62,7 +62,7 @@ Returns `200 OK` whenever the Control Plane HTTP listener is alive (does not req
 ```json
 {
   "status": "ok",
-  "version": "0.4.0"
+  "version": "0.5.0"
 }
 ```
 
@@ -73,7 +73,7 @@ Returns `200 OK` once mocks and any initial scenario are loaded and the server i
 ```json
 {
   "status": "ready",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "active_scenario": "fraud-review"
 }
 ```
@@ -82,7 +82,7 @@ Returns `200 OK` once mocks and any initial scenario are loaded and the server i
 ```json
 {
   "status": "shutting_down",
-  "version": "0.4.0"
+  "version": "0.5.0"
 }
 ```
 
@@ -92,7 +92,7 @@ Returns an operational summary of the running server.
 **Response `200 OK`:**
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.5.0",
   "uptime_seconds": 1432,
   "mocks_dir": "./examples/mocks",
   "mocks_dirs": ["./examples/mocks"],

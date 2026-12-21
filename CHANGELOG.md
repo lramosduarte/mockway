@@ -2,6 +2,23 @@
 
 All notable changes to **mockway** are documented in this file.
 
+## [0.5.0] - 2026-12-20
+
+### Added
+- **One-shot ephemeral test runner (`mockway run`)**: starts mockway in-process for the exact lifetime of a test command (`mockway run [flags] -- <cmd>`), allocates free ephemeral ports (`--port 0` / `--admin-port 0`), injects `MOCKWAY_URL`, `MOCKWAY_PORT`, `MOCKWAY_ADMIN_URL`, and `MOCKWAY_ADMIN_PORT`, forwards signals, propagates the exact child exit code, and supports `--dump-events <file>` and `--dump-events-on-fail <file>` (JSONL export via `Inspector.DumpJSONL`, even under `--no-admin`).
+- **Runtime Control Plane toggles & operational CI profile**:
+  - `--no-ui` (`MOCKWAY_NO_UI`) disables the embedded Web UI while keeping the Admin API active for test assertions and scenario control.
+  - `--no-admin` (`MOCKWAY_NO_ADMIN`) disables the entire Control Plane (implies `--no-ui`, does not bind `--admin-port` or reserve `--admin-prefix`).
+  - `--ephemeral` / `--ci` (`MOCKWAY_EPHEMERAL`) applies strictly operational defaults (`--no-ui`, `--log-level warn`, `--watch=false`, in-memory state) without ever altering scenario-defined behavior (delays, validation modes, retries, or matchers).
+- **Explicit `net.Listen` pre-binding & `--addr-file`**: switches both Data Plane and Control Plane listeners to `net.Listen` + `http.Server.Serve`, eliminating startup readiness races, enabling real `--port 0` / `--admin-port 0` ephemeral port allocation, and optionally writing resolved addresses (`data_url`, `admin_url`, `health_url`, `ready_url`) atomically to `--addr-file` (removed on clean shutdown).
+- **Unauthenticated probes & `distroless`-friendly `healthcheck` / `wait` CLI**:
+  - Added unauthenticated `GET /_admin/health` (liveness, `200 OK`) and `GET /_admin/ready` (readiness, `200 OK` / `503 Service Unavailable` during graceful shutdown drain).
+  - Added `mockway healthcheck` and `mockway wait` subcommands supporting both `--url` (HTTP probe) and `--tcp` (TCP dial probe for `--no-admin`), enabling Docker `HEALTHCHECK` and GitHub Actions `services:` inside `gcr.io/distroless/static-debian12` without `curl` or `sh`.
+- **Flexible fixture & scenario loading (`--mocks` & `--scenario-file`)**:
+  - `--mocks` now auto-detects structured directories (`default/` + `scenarios/`), flat `.md` directories, single `.md` files, and `.zip` bundles across `serve`, `run`, `validate`, `list`, and `export`.
+  - Added repeatable `--scenario-file` (`MOCKWAY_SCENARIO_FILE`) accepting `.md` files, flat directories, or `.zip` bundles (including multi-scenario `.zip` archives with conflict detection on duplicate route IDs per scenario and auto-activation when a single scenario is loaded without `--scenario`).
+- **Deterministic async webhook synchronization (`POST /_admin/chains/wait`)**: replaced bare `sync.WaitGroup` tracking in `internal/chain` with a race-free, leak-free mutex + closed-channel broadcast tracker (`WaitIdle`, `WaitRun`, `WaitEvent`, `ActiveCount`), exposed via `POST /_admin/chains/wait` (`timeout`, `chain_id`, `event_id`; returns `200 OK` when drained or `408 Request Timeout` on timeout).
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
