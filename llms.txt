@@ -1,0 +1,24 @@
+# mockway
+
+> Single-binary Go runtime HTTP mock server with Git-versioned Markdown (`.md`) mocks & scenarios, request contract validation, async webhook chains, selective reverse proxy/bypass, SSE/WebSocket mocking, OpenAPI/Redoc/Hurl import-export, ephemeral CI runner (`mockway run`), OpenTelemetry tracing, and an embedded browser Web UI.
+
+When using `mockway` from a local terminal or CI environment, run `mockway docs` for offline version-matched documentation, `mockway skill install` to install the Agent Skill, and always verify `.md` files with `mockway validate --mocks <path> --strict`.
+
+## AI Agent Quick Start
+
+- [Agent Skill (SKILL.md)](https://raw.githubusercontent.com/lramosduarte/mockway/main/skills/mockway/SKILL.md): Concise operational guide for AI agents covering the `.md` DSL, templates, `when` expressions, CLI commands, Admin API, and validation workflow.
+
+## User Guides
+
+- [Mock Language Guide (.md Cookbook & Cheat Sheet)](https://raw.githubusercontent.com/lramosduarte/mockway/main/docs/mock-language.md): Copy-paste recipes for frontmatter, `## Request` contract validation, `## Response`, `## Stream` (SSE/WebSocket), `## Chain` async webhooks, `{{...}}` templates, `when` expressions, scenarios, and a 1-page cheat sheet.
+- [CLI, Admin API & Deployment Guide](https://raw.githubusercontent.com/lramosduarte/mockway/main/docs/usage.md): CLI subcommands (`serve`, `run`, `healthcheck`, `wait`, `validate`, `list`, `import`, `export`, `docs`, `skill`), runtime overrides (`times`/`ttl`), scenarios, proxy/bypass, OpenAPI/Redoc/Hurl import-export, SQLite `--state-db`, layered `--mocks`, Git sync, Docker/K8s single-port deployment, and OTEL.
+- [Embedded Web UI Guide](https://raw.githubusercontent.com/lramosduarte/mockway/main/docs/web-ui.md): Browser UI walkthrough for routes, starter templates, visual flow preview, scenario uploads, and live SSE Inspector.
+- [Examples Walkthrough](https://raw.githubusercontent.com/lramosduarte/mockway/main/examples/README.md): Working `default/` and `scenarios/` mocks paired with exact `curl`, `hurl`, SSE, and WebSocket commands.
+
+## Optional: Normative Technical Specifications
+
+- [01 — Architecture, CLI, Logging & OTEL](https://raw.githubusercontent.com/lramosduarte/mockway/main/specs/01-architecture.md): Data/Control Plane port modes, structured `log/slog` fields, W3C TraceContext/Baggage propagation, Go package layout, and full CLI flag/env reference.
+- [02 — Layers & Scenarios](https://raw.githubusercontent.com/lramosduarte/mockway/main/specs/02-layers-and-scenarios.md): Resolution precedence, route matching tie-breakers, runtime overrides (`times`/`ttl`), and global vs per-request `X-Mock-Scenario`.
+- [03 — Markdown DSL Grammar](https://raw.githubusercontent.com/lramosduarte/mockway/main/specs/03-markdown-dsl.md): Formal `.md` grammar, matcher syntax, `## Request` schema keywords, `## Stream`, `## Chain`, template helpers, `_config.yaml`, and `mockway validate` rules.
+- [04 — Chain Engine, Proxy & Inspector](https://raw.githubusercontent.com/lramosduarte/mockway/main/specs/04-chain-and-proxy.md): Async webhook execution, retries, auth presets/HMAC-SHA256, deterministic chain waiting, reverse proxy/bypass, Record → Mock, and SSE event schema.
+- [05 — Admin API Contract](https://raw.githubusercontent.com/lramosduarte/mockway/main/specs/05-admin-api.md): Complete HTTP contract for `/_admin/*` (and `/_mockway/api/*` in `--single-port` mode), auth modes, probes (`/health`, `/ready`), and error envelopes.
