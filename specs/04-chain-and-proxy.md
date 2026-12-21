@@ -10,7 +10,7 @@
 - When a matched `mode: mock` route defines `len(route.Chain) > 0`, the Data Plane:
   1. Renders and flushes the full `Response` to the HTTP caller.
   2. Records the initial `traffic` event linked to `chain_run_id`, `trace_id`, and `span_id`.
-  3. Launches the Chain in a goroutine tracked by the server's `sync.WaitGroup`, deriving its context from **`shutdownCtx`** **with the OTEL `SpanContext` and `Baggage` copied from the triggering request** (decoupled from client disconnect cancellation while preserving `trace_id`, `tracestate`, and `baggage`).
+  3. Launches the Chain in a goroutine tracked by the engine's mutex + closed-channel tracker (race-free under concurrent dispatches and waits), deriving its context from **`shutdownCtx`** **with the OTEL `SpanContext` and `Baggage` copied from the triggering request** (decoupled from client disconnect cancellation while preserving `trace_id`, `tracestate`, and `baggage`).
   4. Starts a `mockway.chain` span (`SpanKindInternal`) as a child of the triggering HTTP server span.
 - Concurrency is bounded via a semaphore (default: `100` concurrent chain runs) to protect memory and file descriptors under load.
 
@@ -74,6 +74,10 @@ For each step `i` (`1..N`) in declared order:
   - Starts execution from a specific step (identified by step `id` or 1-based index), tagging the new run with `replayed_from` and `replayed_from_step`.
   - Steps before the start step are **not** re-executed; instead, their recorded outputs (`status`, `headers`, `body`, `body_raw`, `error`, `skipped`) from the source run are seeded into `steps.<id>` and `steps.<index>` and preserved in `ChainRun.Steps` with `status: "reused"`, so downstream templates (`{{steps.auth.body.access_token}}`) and `when` expressions evaluate identically.
   - Optional `skip_delay: true` bypasses configured step delays during replay for faster debugging.
+
+### 1.5 Deterministic Chain Synchronization (`WaitIdle`, `WaitRun`, `WaitEvent`)
+- The Chain engine tracks active runs under a `sync.Mutex` using closed-channel broadcasts (`idleCh`, per-`chain_run_id` done channels, and per-`event_id` channel slices) rather than a bare `sync.WaitGroup`.
+- Callers (`POST /_admin/chains/wait` and graceful shutdown `Engine.WaitIdle`) select directly on the completion channel and `ctx.Done()`, guaranteeing zero concurrent `WaitGroup` races under `go test -race` and zero goroutine leaks when a timeout or client cancellation fires.
 
 ---
 

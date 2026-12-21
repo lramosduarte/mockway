@@ -161,6 +161,17 @@ mockway serve \
   --admin-prefix /_mockway \
   --log-format json
 
+# 2b. Run a test command against an ephemeral mockway instance (one-shot CI/local)
+mockway run \
+  --mocks ./mocks \
+  --scenario fraud-review \
+  --dump-events-on-fail ./mockway-events.jsonl \
+  -- go test ./e2e/...
+
+# 2c. distroless-friendly readiness probes (for Docker HEALTHCHECK & CI)
+mockway healthcheck --url http://127.0.0.1:4001/_admin/ready [--tcp 127.0.0.1:4000] [--timeout 2s]
+mockway wait --url http://127.0.0.1:4001/_admin/ready [--tcp 127.0.0.1:4000] [--timeout 15s] [--interval 100ms]
+
 # 3. Validate all .md files and _config.yaml (CI / pre-commit)
 mockway validate --mocks ./mocks [--strict]
 
@@ -181,7 +192,8 @@ mockway export hurl --mocks ./mocks [--route <id>] [--out ./flow.hurl] [--base-u
 
 | CLI Flag | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
-| `--mocks` | `MOCKWAY_MOCKS_DIR` | `""` | Path(s) to mocks directory (`default/`, `scenarios/`, `_config.yaml`). Repeatable flag (`--mocks /base --mocks /squad`) or colon-separated env (`:` / OS path list separator); later directories override earlier ones by route `id`. Empty = pure runtime mode. |
+| `--mocks` | `MOCKWAY_MOCKS_DIR` | `""` | Path(s) to mocks sources: structured directory (`default/`, `scenarios/`, `_config.yaml`), flat directory of `.md` files, single `.md` file, or `.zip` bundle. Repeatable flag (`--mocks /base --mocks /squad`) or OS path-list separated env (`:`); later entries override earlier ones by route `id`. Empty = pure runtime mode. |
+| `--scenario-file` | `MOCKWAY_SCENARIO_FILE` | `""` | Optional standalone scenario source(s) (`.md` file, flat directory of `.md` files, or `.zip` bundle; repeatable). Loads all contained scenario(s) into memory; auto-activates when a single scenario is loaded and `--scenario` is not set. |
 | `--git-repo` | `MOCKWAY_GIT_REPO` | `""` | Optional Git repository URL (`https://...` or `git@...`) synced as the base mocks source (works with public and private repos, pure-Go in `distroless`). |
 | `--git-ref` | `MOCKWAY_GIT_REF` | `""` | Optional Git branch or tag to track (empty = repository default branch). |
 | `--git-path` | `MOCKWAY_GIT_PATH` | `""` | Optional subdirectory inside the Git repository containing `default/` and `scenarios/` (e.g., `mocks`). |
@@ -198,11 +210,15 @@ mockway export hurl --mocks ./mocks [--route <id>] [--out ./flow.hurl] [--base-u
 | `--git-webhook-secret` | `MOCKWAY_GIT_WEBHOOK_SECRET` | `""` | Dedicated secret enabling `POST /_admin/webhooks/git` (GitHub `X-Hub-Signature-256`, GitLab `X-Gitlab-Token`, or `X-Webhook-Secret`). |
 | `--state-db` | `MOCKWAY_STATE_DB` | `""` | Optional SQLite file path to persist runtime routes, runtime scenarios, active scenario, and runtime fallback proxy overrides across restarts. |
 | `--host` | `MOCKWAY_HOST` | `0.0.0.0` | HTTP bind interface |
-| `--port` | `MOCKWAY_PORT` | `4000` | Data Plane port (or unified port when `--single-port` is enabled) |
-| `--admin-port` | `MOCKWAY_ADMIN_PORT` | `4001` | Control Plane port (ignored when `--single-port` is enabled) |
+| `--port` | `MOCKWAY_PORT` | `4000` | Data Plane port (`0` = OS-assigned ephemeral port via `net.Listen`; unified port when `--single-port` is enabled) |
+| `--admin-port` | `MOCKWAY_ADMIN_PORT` | `4001` | Control Plane port (`0` = OS-assigned ephemeral port; ignored when `--single-port` or `--no-admin` is enabled) |
 | `--single-port` | `MOCKWAY_SINGLE_PORT` | `false` | Serve Data Plane + Web UI/Admin API on a single port |
 | `--admin-prefix` | `MOCKWAY_ADMIN_PREFIX` | `/_mockway` | UI/Admin API URL prefix in single-port mode |
 | `--admin-token` | `MOCKWAY_ADMIN_TOKEN` | `""` | Optional bearer/cookie token to protect the Admin API & Web UI |
+| `--no-ui` | `MOCKWAY_NO_UI` | `false` | Disable the embedded Web UI (`404` on UI routes) while keeping the Admin API active |
+| `--no-admin` | `MOCKWAY_NO_ADMIN` | `false` | Disable the entire Control Plane (implies `--no-ui`; does not bind `--admin-port` or reserve `--admin-prefix`) |
+| `--ephemeral` / `--ci` | `MOCKWAY_EPHEMERAL` | `false` | Operational CI/ephemeral profile: defaults to `--no-ui`, `--log-level warn`, `--watch=false`, and in-memory state (never alters scenario semantics such as delays or contract validation) |
+| `--addr-file` | `MOCKWAY_ADDR_FILE` | `""` | Optional file path where bound addresses (`data_addr`, `data_url`, `admin_addr`, `admin_url`, `health_url`, `ready_url`) are written atomically as JSON once `net.Listen` succeeds (removed on clean shutdown) |
 | `--scenario` | `MOCKWAY_SCENARIO` | `""` | Global scenario activated at boot |
 | `--fallback-proxy` | `MOCKWAY_FALLBACK_PROXY` | `""` | Enables and sets global fallback proxy URL (overrides `_config.yaml`) |
 | `--watch` | `MOCKWAY_WATCH` | `false` | Watch `.md` files and hot-reload changes automatically |
@@ -280,4 +296,4 @@ EXPOSE 8080
 ### Next Planned Features (`WIP — Under Review`)
 Instead of numbered phases, upcoming capabilities are tracked as standalone design proposals in [`07-planned-features.md`](./07-planned-features.md):
 - [ ] **Visual Scenario Request Graph & Flow Preview** (`WIP — Under Review`) — scenario-wide & effective topology graph (Mermaid / interactive SVG) showing overrides, `## Request` gates, `proxy`/`sse`/`ws`, and `## Chain` branches.
-- [ ] **Ephemeral, Local Testing & CI Execution Mode** (`WIP — Under Review`) — `--no-ui`/`--no-admin`, `net.Listen` + `--port 0`/`--addr-file`, `mockway run`, `distroless`-friendly `healthcheck`/`wait`, flat/single-file/ZIP fixture loading, race-free `POST /_admin/chains/wait`, and `--ephemeral`/`--ci` operational defaults.
+- [x] **Ephemeral, Local Testing & CI Execution Mode** (`v0.5`) — `--no-ui`/`--no-admin`, `net.Listen` + `--port 0`/`--addr-file`, `mockway run`, `distroless`-friendly `healthcheck`/`wait` + `/_admin/health` & `/_admin/ready`, flat/single-file/ZIP fixture & `--scenario-file` loading, race-free `POST /_admin/chains/wait`, and `--ephemeral`/`--ci` operational defaults.

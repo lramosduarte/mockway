@@ -36,12 +36,17 @@ import (
 // Engine executes asynchronous webhook chains with bounded concurrency, delays, retries, auth, and OTEL spans.
 type Engine struct {
 	shutdownCtx context.Context
-	wg          sync.WaitGroup
 	sem         chan struct{}
 	tel         *telemetry.Provider
 	log         *logging.Logger
 	ins         *inspector.Inspector
 	getConfig   func() domain.Config
+
+	mu            sync.Mutex
+	active        int
+	idleCh        chan struct{}
+	activeByRun   map[string]chan struct{}
+	activeByEvent map[string][]chan struct{}
 }
 
 // New creates a Chain Engine tied to shutdownCtx for graceful draining.
@@ -59,13 +64,18 @@ func New(
 	if shutdownCtx == nil {
 		shutdownCtx = context.Background()
 	}
+	idleCh := make(chan struct{})
+	close(idleCh)
 	return &Engine{
-		shutdownCtx: shutdownCtx,
-		sem:         make(chan struct{}, maxConcurrent),
-		tel:         tel,
-		log:         log,
-		ins:         ins,
-		getConfig:   getConfig,
+		shutdownCtx:   shutdownCtx,
+		sem:           make(chan struct{}, maxConcurrent),
+		tel:           tel,
+		log:           log,
+		ins:           ins,
+		getConfig:     getConfig,
+		idleCh:        idleCh,
+		activeByRun:   make(map[string]chan struct{}),
+		activeByEvent: make(map[string][]chan struct{}),
 	}
 }
 
@@ -248,9 +258,43 @@ func (e *Engine) dispatchInternal(
 	initialSnapshot := *run
 	initialSnapshot.Steps = append([]domain.StepRun(nil), run.Steps...)
 
-	e.wg.Add(1)
+	doneCh := make(chan struct{})
+	e.mu.Lock()
+	if e.active == 0 {
+		e.idleCh = make(chan struct{})
+	}
+	e.active++
+	e.activeByRun[run.ID] = doneCh
+	if eventID != "" {
+		e.activeByEvent[eventID] = append(e.activeByEvent[eventID], doneCh)
+	}
+	e.mu.Unlock()
+
 	go func() {
-		defer e.wg.Done()
+		defer func() {
+			e.mu.Lock()
+			close(doneCh)
+			delete(e.activeByRun, run.ID)
+			if eventID != "" {
+				list := e.activeByEvent[eventID]
+				for i, ch := range list {
+					if ch == doneCh {
+						list = append(list[:i], list[i+1:]...)
+						break
+					}
+				}
+				if len(list) == 0 {
+					delete(e.activeByEvent, eventID)
+				} else {
+					e.activeByEvent[eventID] = list
+				}
+			}
+			e.active--
+			if e.active == 0 {
+				close(e.idleCh)
+			}
+			e.mu.Unlock()
+		}()
 		select {
 		case e.sem <- struct{}{}:
 			defer func() { <-e.sem }()
@@ -380,19 +424,86 @@ func seedPriorSteps(oldRun *domain.ChainRun, chainSteps []domain.ChainStep, star
 	return reused, results
 }
 
-// Wait blocks until all running chains complete or timeout expires.
-func (e *Engine) Wait(timeout time.Duration) bool {
-	done := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
+// ActiveCount returns the number of currently executing chain runs.
+func (e *Engine) ActiveCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.active
+}
+
+// WaitIdle blocks until all currently active chains complete or ctx is done.
+// Returns true if idle was reached before ctx expired.
+func (e *Engine) WaitIdle(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.Lock()
+	if e.active == 0 {
+		e.mu.Unlock()
 		return true
-	case <-time.After(timeout):
+	}
+	ch := e.idleCh
+	e.mu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
 		return false
 	}
+}
+
+// WaitRun blocks until the specified chain run completes or ctx is done.
+// If the run is already finished or not active, returns true immediately.
+func (e *Engine) WaitRun(ctx context.Context, runID string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.Lock()
+	ch, ok := e.activeByRun[runID]
+	e.mu.Unlock()
+	if !ok {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// WaitEvent blocks until all currently active chains triggered by eventID complete or ctx is done.
+func (e *Engine) WaitEvent(ctx context.Context, eventID string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		e.mu.Lock()
+		list := e.activeByEvent[eventID]
+		if len(list) == 0 {
+			e.mu.Unlock()
+			return true
+		}
+		ch := list[0]
+		e.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// Wait blocks until all running chains complete or timeout expires.
+func (e *Engine) Wait(timeout time.Duration) bool {
+	if timeout <= 0 {
+		return e.WaitIdle(context.Background())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return e.WaitIdle(ctx)
 }
 
 func (e *Engine) execute(baseCtx context.Context, run *domain.ChainRun, route *domain.Route, startIdx int, seededResults map[string]any, skipDelay bool) {

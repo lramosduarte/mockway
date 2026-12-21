@@ -341,3 +341,90 @@ func TestPartialChainReplayReusesPriorStepOutputsAndSkipsDelay(t *testing.T) {
 		t.Fatalf("replayed webhook body = %q", lastBody)
 	}
 }
+
+func TestChainWaitIdleRunEventAndConcurrentDispatch(t *testing.T) {
+	gate := make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			<-gate
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	cfg := domain.DefaultConfig()
+	prov, _ := telemetry.Init(context.Background(), cfg.Telemetry)
+	defer func() { _ = prov.Shutdown(context.Background()) }()
+	ins, _ := inspector.New(50, 10240, "")
+	defer func() { _ = ins.Close() }()
+
+	eng := New(context.Background(), 10, prov, nil, ins, func() domain.Config { return cfg })
+
+	// Idle immediately when nothing is running
+	if !eng.WaitIdle(context.Background()) {
+		t.Fatal("expected WaitIdle to return true when idle")
+	}
+
+	slowRoute := &domain.Route{
+		ID: "slow-route",
+		Chain: []domain.ChainStep{
+			{ID: "s1", Method: "POST", URL: target.URL + "/slow"},
+		},
+	}
+	fastRoute := &domain.Route{
+		ID: "fast-route",
+		Chain: []domain.ChainStep{
+			{ID: "f1", Method: "POST", URL: target.URL + "/fast"},
+		},
+	}
+
+	slowRun := eng.Dispatch(context.Background(), "evt_slow", slowRoute, nil, nil, "")
+
+	// WaitRun times out cleanly while slow chain is blocked
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if eng.WaitRun(shortCtx, slowRun.ID) {
+		t.Fatal("expected WaitRun to time out while gate is closed")
+	}
+	if eng.ActiveCount() != 1 {
+		t.Fatalf("ActiveCount = %d, want 1", eng.ActiveCount())
+	}
+
+	// Concurrent WaitIdle + Dispatch must be race-free under -race
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
+		defer c()
+		if !eng.WaitIdle(ctx) {
+			t.Errorf("WaitIdle timed out")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		fastRun := eng.Dispatch(context.Background(), "evt_fast", fastRoute, nil, nil, "")
+		ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
+		defer c()
+		if !eng.WaitRun(ctx, fastRun.ID) {
+			t.Errorf("WaitRun(fast) timed out")
+		}
+		if !eng.WaitEvent(ctx, "evt_fast") {
+			t.Errorf("WaitEvent(evt_fast) timed out")
+		}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+
+	ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
+	defer c()
+	if !eng.WaitEvent(ctx, "evt_slow") {
+		t.Fatal("WaitEvent(evt_slow) timed out after releasing gate")
+	}
+	wg.Wait()
+
+	if eng.ActiveCount() != 0 {
+		t.Fatalf("ActiveCount = %d, want 0 after drain", eng.ActiveCount())
+	}
+}

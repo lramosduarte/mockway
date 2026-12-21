@@ -543,3 +543,77 @@ services:
 volumes:
   mockway_state:
 ```
+
+---
+
+## 14. Local Testing, GitHub Actions & Ephemeral Environments
+
+### One-Shot Ephemeral Test Runner (`mockway run`)
+
+Start **mockway** for the exact lifetime of a test command with zero shell boilerplate. It binds free ephemeral ports (`--port 0`, `--admin-port 0` via `net.Listen`), injects `MOCKWAY_URL`, `MOCKWAY_PORT`, `MOCKWAY_ADMIN_URL`, and `MOCKWAY_ADMIN_PORT` into the child process, propagates the exact exit code, and shuts down cleanly:
+
+```bash
+mockway run \
+  --mocks ./examples/mocks \
+  --scenario fraud-review \
+  --dump-events-on-fail ./artifacts/mockway-events.jsonl \
+  -- go test -v ./e2e/...
+```
+
+- Use `--no-admin` if you want a pure Data Plane instance with no Control Plane port (`MOCKWAY_ADMIN_URL` is omitted, while `--dump-events-on-fail` still dumps captured events from the in-memory Inspector).
+- Operational CI flags (`--ephemeral` / `--ci`, `--no-ui`, `--no-admin`) **never** disable or alter scenario-defined behavior such as `delay` or `## Request` validation rules.
+
+### Flexible Fixtures (`--mocks` & `--scenario-file`)
+
+For isolated test suites you do not need to create a full `default/` + `scenarios/` directory tree:
+- `--mocks` accepts a structured directory, a **flat directory** of `.md` files, a **single `.md` file**, or a **`.zip` bundle**.
+- `--scenario-file` loads a standalone `.md` file, flat directory, or exported `.zip` scenario bundle on top of base defaults. If it introduces a single scenario and `--scenario` is omitted, that scenario is activated automatically; if a `.zip` contains multiple scenarios, all are loaded (pass `--scenario <name>` to activate one globally or use `X-Mock-Scenario`).
+
+```bash
+mockway run \
+  --mocks ./testdata/base-routes \
+  --scenario-file ./testdata/checkout-timeout.zip \
+  -- hurl --test --variable base_url=$MOCKWAY_URL ./testdata/checkout.hurl
+```
+
+### Deterministic Webhook Synchronization (`POST /_admin/chains/wait`)
+
+Avoid `sleep` in tests asserting asynchronous `## Chain` deliveries:
+
+```bash
+# Wait up to 5s for all active webhook chains (or filter by chain_id / event_id)
+curl -f -X POST "$MOCKWAY_ADMIN_URL/chains/wait?timeout=5s"
+# Returns 200 OK {"drained": true, ...} or 408 Request Timeout {"drained": false, ...}
+```
+
+### `distroless`-Friendly Health & Readiness Probes (`healthcheck` / `wait`)
+
+`GET /_admin/health` (liveness) and `GET /_admin/ready` (readiness; returns `503` during graceful shutdown) are unauthenticated. Because the container image is `distroless` (no `curl`/`sh`), use the built-in subcommands:
+
+```yaml
+services:
+  mockway:
+    image: ghcr.io/lramosduarte/mockway:latest
+    ports:
+      - 4000:4000
+      - 4001:4001
+    env:
+      MOCKWAY_MOCKS_DIR: /mocks
+      MOCKWAY_SCENARIO: gateway-outage
+      MOCKWAY_EPHEMERAL: "true"
+    options: >-
+      --health-cmd "/usr/local/bin/mockway healthcheck --url http://127.0.0.1:4001/_admin/ready"
+      --health-interval 2s
+      --health-timeout 2s
+      --health-retries 10
+```
+
+When running with `--no-admin`, probe the Data Plane TCP socket directly:
+
+```bash
+mockway wait --tcp 127.0.0.1:4000 --timeout 15s
+```
+
+### Ephemeral Ports & `--addr-file`
+
+Pass `--port 0 --addr-file /tmp/mockway-addrs.json` to let the OS assign free ports and atomically write the resolved `data_url`, `admin_url`, `health_url`, and `ready_url` JSON file (automatically removed on graceful shutdown).

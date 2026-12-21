@@ -1,9 +1,12 @@
 package parser
 
 import (
+	"archive/zip"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -14,6 +17,11 @@ import (
 	"github.com/lramosduarte/mockway/internal/domain"
 	"github.com/lramosduarte/mockway/internal/expr"
 	"github.com/lramosduarte/mockway/internal/template"
+)
+
+const (
+	maxZipFileBytes  int64 = 16 << 20 // 16 MiB per file
+	maxZipTotalBytes int64 = 64 << 20 // 64 MiB total uncompressed
 )
 
 var (
@@ -124,11 +132,21 @@ func LoadDirectory(mocksDir string) (*LoadedMocks, error) {
 	return LoadDirectories([]string{mocksDir})
 }
 
-// LoadDirectories loads and merges multiple mocks directories left-to-right.
-// Later directories override earlier ones when routes share the same ID (both in default/
+// LoadDirectories loads and merges multiple mocks sources left-to-right.
+// Each source may be a structured mocks directory (default/ and/or scenarios/), a flat directory
+// of .md files (loaded as default routes), a single .md file, or a .zip bundle.
+// Later sources override earlier ones when routes share the same ID (both in default/
 // and within matching scenarios/<name>/), and _config.yaml files are merged incrementally.
-// Duplicate route IDs within the SAME directory remain validation errors.
+// Duplicate route IDs within the SAME source remain validation errors.
 func LoadDirectories(dirs []string) (*LoadedMocks, error) {
+	loaded, _, err := LoadSources(dirs, nil)
+	return loaded, err
+}
+
+// LoadSources loads and merges base mocks sources (dirs/files/zips) plus standalone scenario-file
+// sources (.md file, flat dir, or .zip bundle). It returns the merged LoadedMocks and the sorted
+// distinct scenario names introduced by scenarioFiles.
+func LoadSources(dirs []string, scenarioFiles []string) (*LoadedMocks, []string, error) {
 	out := &LoadedMocks{
 		Config:    domain.DefaultConfig(),
 		Scenarios: map[string]*domain.Scenario{},
@@ -140,71 +158,191 @@ func LoadDirectories(dirs []string) (*LoadedMocks, error) {
 			cleanDirs = append(cleanDirs, trimmed)
 		}
 	}
-	if len(cleanDirs) == 0 {
-		return out, nil
+	var cleanScenarioFiles []string
+	for _, sf := range scenarioFiles {
+		if trimmed := strings.TrimSpace(sf); trimmed != "" {
+			cleanScenarioFiles = append(cleanScenarioFiles, trimmed)
+		}
+	}
+	if len(cleanDirs) == 0 && len(cleanScenarioFiles) == 0 {
+		return out, nil, nil
+	}
+
+	type sourceEntry struct {
+		path       string
+		info       os.FileInfo
+		zipEntries map[string][]byte
+	}
+
+	readSource := func(src string) (sourceEntry, error) {
+		info, err := os.Stat(src)
+		if err != nil {
+			return sourceEntry{}, fmt.Errorf("stat %q: %w", src, err)
+		}
+		entry := sourceEntry{path: src, info: info}
+		if !info.IsDir() && strings.EqualFold(filepath.Ext(src), ".zip") {
+			zEntries, zErr := readZipEntries(src)
+			if zErr != nil {
+				return sourceEntry{}, zErr
+			}
+			entry.zipEntries = zEntries
+		}
+		return entry, nil
+	}
+
+	mockSources := make([]sourceEntry, 0, len(cleanDirs))
+	for _, d := range cleanDirs {
+		se, err := readSource(d)
+		if err != nil {
+			return out, nil, err
+		}
+		mockSources = append(mockSources, se)
+	}
+	scSources := make([]sourceEntry, 0, len(cleanScenarioFiles))
+	for _, sf := range cleanScenarioFiles {
+		se, err := readSource(sf)
+		if err != nil {
+			return out, nil, err
+		}
+		scSources = append(scSources, se)
 	}
 
 	// 1. Merge _config.yaml files left-to-right so routes validate against final merged config (e.g. auth_presets).
 	cfg := domain.DefaultConfig()
-	for _, dir := range cleanDirs {
-		path := filepath.Join(dir, "_config.yaml")
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			if os.IsNotExist(err) {
+	for _, se := range mockSources {
+		var raw []byte
+		var cfgPath string
+		if se.info.IsDir() {
+			cfgPath = filepath.Join(se.path, "_config.yaml")
+			b, err := os.ReadFile(cfgPath)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				out.Result.AddError(cfgPath, "", "_config.yaml", fmt.Sprintf("read %s: %v", cfgPath, err))
+				return out, nil, fmt.Errorf("read %s: %w", cfgPath, err)
+			}
+			raw = b
+		} else if se.zipEntries != nil {
+			b, ok := se.zipEntries["_config.yaml"]
+			if !ok {
 				continue
 			}
-			out.Result.AddError(path, "", "_config.yaml", fmt.Sprintf("read %s: %v", path, err))
-			return out, fmt.Errorf("read %s: %w", path, err)
+			cfgPath = se.path + ":_config.yaml"
+			raw = b
+		} else {
+			continue
 		}
 		if err := yaml.Unmarshal(raw, &cfg); err != nil {
-			out.Result.AddError(path, "", "_config.yaml", fmt.Sprintf("parse %s: %v", path, err))
-			return out, fmt.Errorf("parse %s: %w", path, err)
+			out.Result.AddError(cfgPath, "", "_config.yaml", fmt.Sprintf("parse %s: %v", cfgPath, err))
+			return out, nil, fmt.Errorf("parse %s: %w", cfgPath, err)
 		}
 	}
 	normalizeConfigDefaults(&cfg)
 	out.Config = cfg
 
-	// 2. Load and merge default/ and scenarios/ left-to-right.
+	// 2. Load and merge default/ and scenarios/ left-to-right from mocks sources.
 	defaultByID := map[string]*domain.Route{}
 	defaultOrder := []string{}
 	scenarioByName := map[string]map[string]*domain.Route{}
 
-	for _, dir := range cleanDirs {
-		defaultDir := filepath.Join(dir, "default")
-		if info, err := os.Stat(defaultDir); err == nil && info.IsDir() {
-			routes := loadRoutesTree(defaultDir, dir, domain.LayerDefault, "", &cfg, &out.Result)
-			for _, r := range routes {
-				if _, exists := defaultByID[r.ID]; !exists {
-					defaultOrder = append(defaultOrder, r.ID)
-				}
-				defaultByID[r.ID] = r
+	addDefaults := func(routes []*domain.Route) {
+		for _, r := range routes {
+			if _, exists := defaultByID[r.ID]; !exists {
+				defaultOrder = append(defaultOrder, r.ID)
 			}
+			defaultByID[r.ID] = r
 		}
+	}
+	addScenarioRoutes := func(name string, routes []*domain.Route) {
+		if scenarioByName[name] == nil {
+			scenarioByName[name] = map[string]*domain.Route{}
+		}
+		for _, r := range routes {
+			scenarioByName[name][r.ID] = r
+		}
+	}
 
-		scenariosDir := filepath.Join(dir, "scenarios")
-		if entries, err := os.ReadDir(scenariosDir); err == nil {
-			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-			for _, entry := range entries {
-				if !entry.IsDir() {
-					continue
+	for _, se := range mockSources {
+		switch {
+		case se.info.IsDir():
+			defaultDir := filepath.Join(se.path, "default")
+			scenariosDir := filepath.Join(se.path, "scenarios")
+			hasDefault := isDir(defaultDir)
+			hasScenarios := isDir(scenariosDir)
+
+			if hasDefault || hasScenarios {
+				if hasDefault {
+					addDefaults(loadRoutesTree(defaultDir, se.path, domain.LayerDefault, "", &cfg, &out.Result))
 				}
-				name := entry.Name()
-				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-					continue
+				if hasScenarios {
+					loadScenariosSubdir(scenariosDir, se.path, &cfg, &out.Result, addScenarioRoutes)
 				}
-				if !scenarioRe.MatchString(name) {
-					out.Result.AddError(filepath.Join("scenarios", name), "", "scenario", fmt.Sprintf("invalid scenario name %q", name))
-					continue
-				}
-				scDir := filepath.Join(scenariosDir, name)
-				routes := loadRoutesTree(scDir, dir, domain.LayerScenario, name, &cfg, &out.Result)
-				if scenarioByName[name] == nil {
-					scenarioByName[name] = map[string]*domain.Route{}
-				}
-				for _, r := range routes {
-					scenarioByName[name][r.ID] = r
-				}
+			} else {
+				// Flat directory: load all .md files directly as default routes.
+				addDefaults(loadRoutesTree(se.path, se.path, domain.LayerDefault, "", &cfg, &out.Result))
 			}
+
+		case strings.EqualFold(filepath.Ext(se.path), ".md"):
+			if rt := loadSingleRouteFile(se.path, filepath.Base(se.path), filepath.Base(se.path), domain.LayerDefault, "", &cfg, &out.Result); rt != nil {
+				addDefaults([]*domain.Route{rt})
+			}
+
+		case se.zipEntries != nil:
+			defRoutes, scMap := loadRoutesFromZip(se.path, se.zipEntries, false, &cfg, &out.Result)
+			addDefaults(defRoutes)
+			for name, routes := range scMap {
+				addScenarioRoutes(name, routes)
+			}
+
+		default:
+			return out, nil, fmt.Errorf("unsupported mocks source %q (expected directory, .md file, or .zip archive)", se.path)
+		}
+	}
+
+	// 3. Load and merge standalone --scenario-file sources.
+	scFileNamesSet := map[string]bool{}
+	recordScenarioFile := func(name string, routes []*domain.Route) {
+		scFileNamesSet[name] = true
+		addScenarioRoutes(name, routes)
+	}
+
+	for _, se := range scSources {
+		switch {
+		case se.info.IsDir():
+			scenariosDir := filepath.Join(se.path, "scenarios")
+			if isDir(scenariosDir) {
+				loadScenariosSubdir(scenariosDir, se.path, &cfg, &out.Result, recordScenarioFile)
+			} else {
+				name := deriveScenarioName(filepath.Base(se.path))
+				if !scenarioRe.MatchString(name) {
+					out.Result.AddError(se.path, "", "scenario", fmt.Sprintf("invalid derived scenario name %q from %q", name, se.path))
+					continue
+				}
+				routes := loadRoutesTree(se.path, filepath.Dir(se.path), domain.LayerScenario, name, &cfg, &out.Result)
+				recordScenarioFile(name, routes)
+			}
+
+		case strings.EqualFold(filepath.Ext(se.path), ".md"):
+			base := strings.TrimSuffix(filepath.Base(se.path), filepath.Ext(se.path))
+			name := deriveScenarioName(base)
+			if !scenarioRe.MatchString(name) {
+				out.Result.AddError(se.path, "", "scenario", fmt.Sprintf("invalid derived scenario name %q from %q", name, se.path))
+				continue
+			}
+			rel := filepath.ToSlash(filepath.Join("scenarios", name, filepath.Base(se.path)))
+			if rt := loadSingleRouteFile(se.path, rel, filepath.Base(se.path), domain.LayerScenario, name, &cfg, &out.Result); rt != nil {
+				recordScenarioFile(name, []*domain.Route{rt})
+			}
+
+		case se.zipEntries != nil:
+			_, scMap := loadRoutesFromZip(se.path, se.zipEntries, true, &cfg, &out.Result)
+			for name, routes := range scMap {
+				recordScenarioFile(name, routes)
+			}
+
+		default:
+			return out, nil, fmt.Errorf("unsupported scenario file %q (expected directory, .md file, or .zip archive)", se.path)
 		}
 	}
 
@@ -230,7 +368,323 @@ func LoadDirectories(dirs []string) (*LoadedMocks, error) {
 		}
 	}
 
-	return out, nil
+	loadedScenarioNames := make([]string, 0, len(scFileNamesSet))
+	for name := range scFileNamesSet {
+		loadedScenarioNames = append(loadedScenarioNames, name)
+	}
+	sort.Strings(loadedScenarioNames)
+
+	return out, loadedScenarioNames, nil
+}
+
+func isDir(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+func loadScenariosSubdir(
+	scenariosDir, mocksRoot string,
+	cfg *domain.Config,
+	res *ValidationResult,
+	onScenario func(name string, routes []*domain.Route),
+) {
+	entries, err := os.ReadDir(scenariosDir)
+	if err != nil {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		if !scenarioRe.MatchString(name) {
+			res.AddError(filepath.Join("scenarios", name), "", "scenario", fmt.Sprintf("invalid scenario name %q", name))
+			continue
+		}
+		scDir := filepath.Join(scenariosDir, name)
+		routes := loadRoutesTree(scDir, mocksRoot, domain.LayerScenario, name, cfg, res)
+		onScenario(name, routes)
+	}
+}
+
+func loadSingleRouteFile(
+	fullPath, sourceFile, fallbackRel string,
+	layer domain.Layer,
+	scenario string,
+	cfg *domain.Config,
+	res *ValidationResult,
+) *domain.Route {
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		res.AddError(sourceFile, "", "", fmt.Sprintf("read file: %v", err))
+		return nil
+	}
+	route, err := ParseMarkdown(raw, fallbackRel)
+	if err != nil {
+		res.AddError(sourceFile, "", "", err.Error())
+		return nil
+	}
+	route.SourceFile = sourceFile
+	route.Layer = layer
+	route.Scenario = scenario
+
+	if route.Response.BodyFile != "" && route.Response.Body == "" {
+		bfPath := filepath.Join(filepath.Dir(fullPath), route.Response.BodyFile)
+		bfBytes, err := os.ReadFile(bfPath)
+		if err != nil {
+			res.AddError(sourceFile, route.ID, "response.body_file", fmt.Sprintf("cannot read body_file %q: %v", route.Response.BodyFile, err))
+		} else {
+			route.Response.Body = string(bfBytes)
+		}
+	}
+	ValidateRoute(route, cfg, layer == domain.LayerDefault, res)
+	return route
+}
+
+func readZipEntries(zipPath string) (map[string][]byte, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, fmt.Errorf("open zip %q: %w", zipPath, err)
+	}
+	defer func() { _ = zr.Close() }()
+
+	entries := make(map[string][]byte)
+	var totalBytes int64
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		cleaned := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
+		cleaned = strings.TrimPrefix(cleaned, "./")
+		if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, "/../") {
+			return nil, fmt.Errorf("zip %q contains unsafe path %q", zipPath, f.Name)
+		}
+		if strings.HasPrefix(cleaned, "__MACOSX/") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("open zip entry %q in %q: %w", f.Name, zipPath, err)
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, maxZipFileBytes+1))
+		_ = rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read zip entry %q in %q: %w", f.Name, zipPath, err)
+		}
+		if int64(len(data)) > maxZipFileBytes {
+			return nil, fmt.Errorf("zip entry %q exceeds %d bytes limit", f.Name, maxZipFileBytes)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxZipTotalBytes {
+			return nil, fmt.Errorf("zip %q exceeds %d bytes total uncompressed limit", zipPath, maxZipTotalBytes)
+		}
+		entries[cleaned] = data
+	}
+	return entries, nil
+}
+
+func loadRoutesFromZip(
+	zipPath string,
+	entries map[string][]byte,
+	asScenarioSource bool,
+	cfg *domain.Config,
+	res *ValidationResult,
+) ([]*domain.Route, map[string][]*domain.Route) {
+	var mdPaths []string
+	for name := range entries {
+		if !strings.EqualFold(path.Ext(name), ".md") {
+			continue
+		}
+		if isIgnoredZipMarkdown(name) {
+			continue
+		}
+		mdPaths = append(mdPaths, name)
+	}
+	sort.Strings(mdPaths)
+
+	hasStructured := false
+	hasStructuredScenarios := false
+	for _, p := range mdPaths {
+		if strings.HasPrefix(p, "default/") {
+			hasStructured = true
+		}
+		if strings.HasPrefix(p, "scenarios/") {
+			hasStructured = true
+			hasStructuredScenarios = true
+		}
+	}
+
+	var defaults []*domain.Route
+	seenDefault := map[string]string{}
+	scenarios := map[string][]*domain.Route{}
+	seenByScenario := map[string]map[string]string{}
+
+	parseZipMD := func(entryPath, fallbackRel string, layer domain.Layer, scName string) *domain.Route {
+		rt, err := ParseMarkdown(entries[entryPath], fallbackRel)
+		if err != nil {
+			res.AddError(entryPath, "", "", err.Error())
+			return nil
+		}
+		rt.SourceFile = entryPath
+		rt.Layer = layer
+		rt.Scenario = scName
+		if rt.Response.BodyFile != "" && rt.Response.Body == "" {
+			bfKey := path.Clean(path.Join(path.Dir(entryPath), rt.Response.BodyFile))
+			if bfBytes, ok := entries[bfKey]; ok {
+				rt.Response.Body = string(bfBytes)
+			} else {
+				res.AddError(entryPath, rt.ID, "response.body_file", fmt.Sprintf("cannot read body_file %q in zip %q", rt.Response.BodyFile, zipPath))
+			}
+		}
+		ValidateRoute(rt, cfg, layer == domain.LayerDefault, res)
+		return rt
+	}
+
+	if asScenarioSource {
+		if hasStructuredScenarios {
+			for _, p := range mdPaths {
+				if !strings.HasPrefix(p, "scenarios/") {
+					continue
+				}
+				rest := strings.TrimPrefix(p, "scenarios/")
+				slash := strings.IndexByte(rest, '/')
+				if slash <= 0 {
+					continue
+				}
+				scName := rest[:slash]
+				relToSc := rest[slash+1:]
+				if !scenarioRe.MatchString(scName) {
+					res.AddError(p, "", "scenario", fmt.Sprintf("invalid scenario name %q", scName))
+					continue
+				}
+				rt := parseZipMD(p, relToSc, domain.LayerScenario, scName)
+				if rt == nil {
+					continue
+				}
+				if seenByScenario[scName] == nil {
+					seenByScenario[scName] = map[string]string{}
+				}
+				if prev, dup := seenByScenario[scName][rt.ID]; dup {
+					res.AddError(p, rt.ID, "id", fmt.Sprintf("duplicate route id %q in scenario %q (already defined in %s)", rt.ID, scName, prev))
+					continue
+				}
+				seenByScenario[scName][rt.ID] = p
+				scenarios[scName] = append(scenarios[scName], rt)
+			}
+			return nil, scenarios
+		}
+
+		// Flat zip passed to --scenario-file: derive scenario name from zip filename.
+		base := strings.TrimSuffix(filepath.Base(zipPath), filepath.Ext(zipPath))
+		scName := deriveScenarioName(base)
+		if !scenarioRe.MatchString(scName) {
+			res.AddError(zipPath, "", "scenario", fmt.Sprintf("invalid derived scenario name %q from %q", scName, zipPath))
+			return nil, scenarios
+		}
+		seenByScenario[scName] = map[string]string{}
+		for _, p := range mdPaths {
+			rt := parseZipMD(p, p, domain.LayerScenario, scName)
+			if rt == nil {
+				continue
+			}
+			if prev, dup := seenByScenario[scName][rt.ID]; dup {
+				res.AddError(p, rt.ID, "id", fmt.Sprintf("duplicate route id %q in scenario %q (already defined in %s)", rt.ID, scName, prev))
+				continue
+			}
+			seenByScenario[scName][rt.ID] = p
+			scenarios[scName] = append(scenarios[scName], rt)
+		}
+		return nil, scenarios
+	}
+
+	// Loaded via --mocks <bundle.zip>
+	for _, p := range mdPaths {
+		if hasStructured {
+			switch {
+			case strings.HasPrefix(p, "default/"):
+				rel := strings.TrimPrefix(p, "default/")
+				rt := parseZipMD(p, rel, domain.LayerDefault, "")
+				if rt == nil {
+					continue
+				}
+				if prev, dup := seenDefault[rt.ID]; dup {
+					res.AddError(p, rt.ID, "id", fmt.Sprintf("duplicate route id %q (already defined in %s)", rt.ID, prev))
+					continue
+				}
+				seenDefault[rt.ID] = p
+				defaults = append(defaults, rt)
+			case strings.HasPrefix(p, "scenarios/"):
+				rest := strings.TrimPrefix(p, "scenarios/")
+				slash := strings.IndexByte(rest, '/')
+				if slash <= 0 {
+					continue
+				}
+				scName := rest[:slash]
+				rel := rest[slash+1:]
+				if !scenarioRe.MatchString(scName) {
+					res.AddError(p, "", "scenario", fmt.Sprintf("invalid scenario name %q", scName))
+					continue
+				}
+				rt := parseZipMD(p, rel, domain.LayerScenario, scName)
+				if rt == nil {
+					continue
+				}
+				if seenByScenario[scName] == nil {
+					seenByScenario[scName] = map[string]string{}
+				}
+				if prev, dup := seenByScenario[scName][rt.ID]; dup {
+					res.AddError(p, rt.ID, "id", fmt.Sprintf("duplicate route id %q in scenario %q (already defined in %s)", rt.ID, scName, prev))
+					continue
+				}
+				seenByScenario[scName][rt.ID] = p
+				scenarios[scName] = append(scenarios[scName], rt)
+			}
+			continue
+		}
+		// Flat zip: load all .md entries as default routes.
+		rt := parseZipMD(p, p, domain.LayerDefault, "")
+		if rt == nil {
+			continue
+		}
+		if prev, dup := seenDefault[rt.ID]; dup {
+			res.AddError(p, rt.ID, "id", fmt.Sprintf("duplicate route id %q (already defined in %s)", rt.ID, prev))
+			continue
+		}
+		seenDefault[rt.ID] = p
+		defaults = append(defaults, rt)
+	}
+	return defaults, scenarios
+}
+
+func isIgnoredZipMarkdown(p string) bool {
+	parts := strings.Split(p, "/")
+	for _, seg := range parts {
+		if strings.HasPrefix(seg, ".") || strings.HasPrefix(seg, "_") {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveScenarioName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "._-")
 }
 
 func normalizeConfigDefaults(cfg *domain.Config) {

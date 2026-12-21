@@ -152,7 +152,7 @@ Because **mockway** ships as a single static binary (`CGO_ENABLED=0`, zero Node 
 
 ---
 
-## 2. Ephemeral, Local Testing & CI Execution Mode (`WIP — Under Review`)
+## 2. Ephemeral, Local Testing & CI Execution Mode (`Implemented`)
 
 ### 2.1 Problem & Motivation
 Today **mockway** already loads `default/` and activates a target scenario at startup (`mockway serve --mocks ./mocks --scenario <name>` or via `--git-repo`) and supports parallel scenario isolation via `X-Mock-Scenario`. However, running **mockway** inside local automated tests, GitHub Actions pipelines, Docker Compose test stacks, or short-lived ephemeral environments still involves unnecessary friction:
@@ -341,11 +341,11 @@ mockway run \
 
 ---
 
-### 2.5 Open Questions / Acceptance Checklist Before Implementation
-- [ ] Confirm health check path when `--no-admin` is active: rely solely on `mockway healthcheck --tcp <host:port>` (zero Data Plane path reservation, recommended) vs adding an opt-in `--health-path`.
-- [ ] Confirm `POST /_admin/chains/wait` status code on timeout (`408 Request Timeout` vs `200 OK` with `"drained": false`).
-- [ ] Confirm whether `mockway run` should also support `--no-admin` cleanly (omitting `MOCKWAY_ADMIN_URL` and still supporting `--dump-events-on-fail` in-process from the Inspector instance).
-- [ ] Confirm `--scenario-file` behavior when the bundle contains multiple scenarios inside a `.zip` (error unless `--scenario <name>` selects one, or load all and require `--scenario` to activate).
+### 2.5 Accepted Decisions
+- [x] **Health & readiness probes**: unauthenticated `GET /_admin/health` (liveness, always `200`) and `GET /_admin/ready` (readiness, `200` when ready / `503` during graceful shutdown), plus `mockway healthcheck --tcp <host:port>` for `--no-admin` mode (zero Data Plane path collision).
+- [x] **`POST /_admin/chains/wait` timeout status**: returns `408 Request Timeout` with `{"drained": false, "active_chains": N, "elapsed_ms": ...}` so `curl -f` and CI scripts fail fast on hung chains.
+- [x] **`mockway run` with `--no-admin`**: omits `MOCKWAY_ADMIN_URL`/`MOCKWAY_ADMIN_PORT` while keeping the in-memory `Inspector` active so `--dump-events` / `--dump-events-on-fail` and `--log-file` still work.
+- [x] **`--scenario-file` multi-scenario `.zip`**: loads all scenarios from the bundle (raising validation errors only on real conflicts such as duplicate route IDs within the same scenario); auto-activates when a single scenario is loaded and `--scenario` is not set.
 
 ---
 
@@ -354,5 +354,5 @@ mockway run \
 Future standalone feature proposals can be added below as independent sections (with problem statement, API/DSL impact, and acceptance checklist) before moving into the normative specs (`01`–`06`):
 
 - *(Proposed)* **Visual Scenario Request Graph & Flow Preview** — Section 1 above (`WIP — Under Review`).
-- *(Proposed)* **Ephemeral, Local Testing & CI Execution Mode** — Section 2 above (`WIP — Under Review`).
+- *(Implemented)* **Ephemeral, Local Testing & CI Execution Mode** — Section 2 above (promoted to `01-architecture.md`, `04-chain-and-proxy.md`, and `05-admin-api.md`).
 - *(Idea)* **Live Trace Replay & Diff in Graph View** — overlay captured Inspector traces onto the scenario graph to compare expected vs actual path/status/chain execution.

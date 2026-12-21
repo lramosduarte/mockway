@@ -43,6 +43,8 @@ When `--admin-token` is non-empty, all Admin API endpoints require authenticatio
 
 Unauthenticated requests receive `401 Unauthorized` with `WWW-Authenticate: Bearer` and the standard `unauthorized` error envelope.
 
+The probe endpoints `GET /_admin/health` and `GET /_admin/ready` are intentionally **unauthenticated** so container orchestrators, CI services, and `mockway healthcheck` / `mockway wait` can check liveness and readiness without holding the admin token.
+
 #### `POST /_admin/auth/login`
 Validates `{"token": "..."}` against the configured admin token and sets an `HttpOnly; SameSite=Strict` cookie scoped to the Admin API prefix. Returns `200 OK` (`{"authenticated": true}`) or `401 Unauthorized`.
 
@@ -51,7 +53,38 @@ Clears the `mockway_admin_token` cookie and returns `200 OK` (`{"authenticated":
 
 ---
 
-## 2. Status, Configuration, and Global Controls
+## 2. Status, Probes, Configuration, and Global Controls
+
+### `GET /_admin/health` (Unauthenticated Liveness Probe)
+Returns `200 OK` whenever the Control Plane HTTP listener is alive (does not require `--admin-token`).
+
+**Response `200 OK`:**
+```json
+{
+  "status": "ok",
+  "version": "0.4.0"
+}
+```
+
+### `GET /_admin/ready` (Unauthenticated Readiness Probe)
+Returns `200 OK` once mocks and any initial scenario are loaded and the server is accepting traffic. Immediately transitions to `503 Service Unavailable` when graceful shutdown (`SIGINT`/`SIGTERM`) begins. Does not require `--admin-token`.
+
+**Response `200 OK`:**
+```json
+{
+  "status": "ready",
+  "version": "0.4.0",
+  "active_scenario": "fraud-review"
+}
+```
+
+**Response `503 Service Unavailable` (during shutdown drain):**
+```json
+{
+  "status": "shutting_down",
+  "version": "0.4.0"
+}
+```
 
 ### `GET /_admin/status`
 Returns an operational summary of the running server.
@@ -493,5 +526,32 @@ Replays a prior `ChainRun` using its original captured `req` and `res` context. 
   "replayed_from_step": "notify",
   "route_id": "payments-create",
   "status": "running"
+}
+```
+
+### `POST /_admin/chains/wait`
+Blocks until active asynchronous webhook chains complete (or `timeout` expires). Useful in automated tests and CI scripts to assert webhook side effects deterministically without arbitrary sleeps.
+
+**Optional query parameters or JSON body:**
+- `timeout`: Go duration string (default `10s`, maximum `5m`)
+- `chain_id`: wait for a specific `ChainRun` ID to complete
+- `event_id`: wait for all active chains triggered by a specific `event_id` to complete
+- When neither `chain_id` nor `event_id` is specified, waits until all active chains drain to zero.
+
+**Response `200 OK` (all targeted chains drained):**
+```json
+{
+  "drained": true,
+  "active_chains": 0,
+  "elapsed_ms": 412
+}
+```
+
+**Response `408 Request Timeout` (timeout expired before completion):**
+```json
+{
+  "drained": false,
+  "active_chains": 1,
+  "elapsed_ms": 5000
 }
 ```

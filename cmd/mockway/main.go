@@ -6,32 +6,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/lramosduarte/mockway/internal/admin"
-	"github.com/lramosduarte/mockway/internal/chain"
-	"github.com/lramosduarte/mockway/internal/domain"
-	"github.com/lramosduarte/mockway/internal/gitsync"
 	"github.com/lramosduarte/mockway/internal/hurl"
-	"github.com/lramosduarte/mockway/internal/inspector"
-	"github.com/lramosduarte/mockway/internal/logging"
 	"github.com/lramosduarte/mockway/internal/openapi"
 	"github.com/lramosduarte/mockway/internal/parser"
-	"github.com/lramosduarte/mockway/internal/server"
-	"github.com/lramosduarte/mockway/internal/state"
-	"github.com/lramosduarte/mockway/internal/store"
-	"github.com/lramosduarte/mockway/internal/telemetry"
-	"github.com/lramosduarte/mockway/internal/ui"
-	"github.com/lramosduarte/mockway/internal/watcher"
 )
 
 func main() {
@@ -47,6 +34,12 @@ func main() {
 	switch sub {
 	case "serve":
 		err = runServe(args)
+	case "run":
+		err = runRun(args)
+	case "healthcheck":
+		err = runHealthcheck(args)
+	case "wait":
+		err = runWait(args)
 	case "validate":
 		err = runValidate(args)
 	case "list":
@@ -68,6 +61,10 @@ func main() {
 	}
 
 	if err != nil {
+		var codeErr exitCodeError
+		if errors.As(err, &codeErr) {
+			os.Exit(codeErr.code)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -78,7 +75,10 @@ func printUsage() {
 
 Usage:
   mockway serve [flags]            Start the mock/proxy server and embedded Web UI
-  mockway validate [flags]         Validate all .md files and _config.yaml in a mocks directory
+  mockway run [flags] -- <cmd>     Start an ephemeral mockway instance for the lifetime of a command
+  mockway healthcheck [flags]      Probe HTTP /_admin/ready or TCP port (distroless-friendly)
+  mockway wait [flags]             Wait until mockway is ready (HTTP or TCP probe with retry)
+  mockway validate [flags]         Validate all .md files and _config.yaml in a mocks source
   mockway list [flags]             List discovered default routes and scenarios
   mockway import openapi [flags]   Import an OpenAPI 3.x file/URL into Markdown mocks
   mockway import redoc [flags]     Import a Redoc HTML page/URL into Markdown mocks
@@ -97,8 +97,8 @@ func runValidate(args []string) error {
 
 	dirs := resolveMocksDirs(mocksDirs, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
 	for _, d := range dirs {
-		if !watcher.Exists(d) {
-			return fmt.Errorf("mocks directory %q does not exist", d)
+		if !pathExists(d) {
+			return fmt.Errorf("mocks path %q does not exist", d)
 		}
 	}
 	loaded, err := parser.LoadDirectories(dirs)
@@ -134,8 +134,8 @@ func runList(args []string) error {
 
 	dirs := resolveMocksDirs(mocksDirs, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
 	for _, d := range dirs {
-		if !watcher.Exists(d) {
-			return fmt.Errorf("mocks directory %q does not exist", d)
+		if !pathExists(d) {
+			return fmt.Errorf("mocks path %q does not exist", d)
 		}
 	}
 	loaded, err := parser.LoadDirectories(dirs)
@@ -274,8 +274,8 @@ func runExport(args []string) error {
 
 	dirs := resolveMocksDirs(mocksFlag, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
 	for _, d := range dirs {
-		if !watcher.Exists(d) {
-			return fmt.Errorf("mocks directory %q does not exist", d)
+		if !pathExists(d) {
+			return fmt.Errorf("mocks path %q does not exist", d)
 		}
 	}
 	loaded, err := parser.LoadDirectories(dirs)
@@ -373,8 +373,8 @@ func runExportHurl(args []string) error {
 
 	dirs := resolveMocksDirs(mocksFlag, envStr("MOCKWAY_MOCKS_DIR", "./mocks"))
 	for _, d := range dirs {
-		if !watcher.Exists(d) {
-			return fmt.Errorf("mocks directory %q does not exist", d)
+		if !pathExists(d) {
+			return fmt.Errorf("mocks path %q does not exist", d)
 		}
 	}
 	loaded, err := parser.LoadDirectories(dirs)
@@ -431,474 +431,59 @@ func splitCSV(raw string) []string {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	var mocksFlag multiPathFlag
-	fs.Var(&mocksFlag, "mocks", "Mocks directory (repeatable; later overrides earlier; empty = pure runtime mode)")
-	gitRepo := fs.String("git-repo", envStr("MOCKWAY_GIT_REPO", ""), "Optional Git repository URL (public or private) synced as base mocks source")
-	gitRef := fs.String("git-ref", envStr("MOCKWAY_GIT_REF", ""), "Optional Git branch or tag to track (empty = default branch)")
-	gitPath := fs.String("git-path", envStr("MOCKWAY_GIT_PATH", ""), "Optional subdirectory inside Git repo containing default/ and scenarios/")
-	gitCacheDir := fs.String("git-cache-dir", envStr("MOCKWAY_GIT_CACHE_DIR", ""), "Optional local cache dir for Git sync working tree")
-	gitToken := fs.String("git-token", envStr("MOCKWAY_GIT_TOKEN", ""), "Optional HTTPS token (PAT / Deploy Token) for private Git repo")
-	gitTokenFile := fs.String("git-token-file", envStr("MOCKWAY_GIT_TOKEN_FILE", ""), "Optional file containing HTTPS Git token")
-	gitUsername := fs.String("git-username", envStr("MOCKWAY_GIT_USERNAME", "x-access-token"), "HTTPS username paired with --git-token")
-	gitSSHKeyFile := fs.String("git-ssh-key-file", envStr("MOCKWAY_GIT_SSH_KEY_FILE", ""), "Optional SSH private key file (Deploy Key) for private git@ repos")
-	gitSSHKey := fs.String("git-ssh-key", envStr("MOCKWAY_GIT_SSH_KEY", ""), "Optional inline PEM SSH private key")
-	gitSSHPassphrase := fs.String("git-ssh-passphrase", envStr("MOCKWAY_GIT_SSH_PASSPHRASE", ""), "Optional passphrase for encrypted SSH key")
-	gitSSHKnownHosts := fs.String("git-ssh-known-hosts", envStr("MOCKWAY_GIT_SSH_KNOWN_HOSTS", ""), "Optional known_hosts file path for SSH host key verification")
-	gitSSHInsecure := fs.Bool("git-ssh-insecure-ignore-host-key", envBool("MOCKWAY_GIT_SSH_INSECURE_IGNORE_HOST_KEY", false), "Skip SSH host key verification when known_hosts is not set")
-	gitPoll := fs.Duration("git-poll", envDuration("MOCKWAY_GIT_POLL", 0), "Optional Git polling interval (e.g. 60s; 0 = boot + manual/webhook only)")
-	gitWebhookSecret := fs.String("git-webhook-secret", envStr("MOCKWAY_GIT_WEBHOOK_SECRET", ""), "Dedicated secret enabling POST /_admin/webhooks/git (GitHub/GitLab push webhook)")
-	stateDBPath := fs.String("state-db", envStr("MOCKWAY_STATE_DB", ""), "Optional SQLite file path to persist runtime state across restarts")
-	host := fs.String("host", envStr("MOCKWAY_HOST", "0.0.0.0"), "Bind host")
-	port := fs.Int("port", envInt("MOCKWAY_PORT", 4000), "Data Plane port (or unified port in --single-port mode)")
-	adminPort := fs.Int("admin-port", envInt("MOCKWAY_ADMIN_PORT", 4001), "Control Plane port (ignored with --single-port)")
-	singlePort := fs.Bool("single-port", envBool("MOCKWAY_SINGLE_PORT", false), "Serve Data Plane and Control Plane on one port")
-	adminPrefix := fs.String("admin-prefix", envStr("MOCKWAY_ADMIN_PREFIX", "/_mockway"), "Control Plane prefix in --single-port mode")
-	adminToken := fs.String("admin-token", envStr("MOCKWAY_ADMIN_TOKEN", ""), "Optional bearer token to protect the Admin API and UI")
-	scenario := fs.String("scenario", envStr("MOCKWAY_SCENARIO", ""), "Initial global scenario to activate")
-	fallbackProxy := fs.String("fallback-proxy", envStr("MOCKWAY_FALLBACK_PROXY", ""), "Global fallback proxy target URL")
-	watchFiles := fs.Bool("watch", envBool("MOCKWAY_WATCH", false), "Watch mocks directory for changes")
-	logLevel := fs.String("log-level", envStr("MOCKWAY_LOG_LEVEL", ""), "Log level: debug|info|warn|error")
-	logFormat := fs.String("log-format", envStr("MOCKWAY_LOG_FORMAT", ""), "Log format: text|json")
-	logBodies := fs.Bool("log-bodies", envBool("MOCKWAY_LOG_BODIES", false), "Include request/response bodies in stdout logs")
-	logRedact := fs.Bool("log-redact", envBool("MOCKWAY_LOG_REDACT", true), "Redact sensitive headers in stdout logs")
-	logFile := fs.String("log-file", envStr("MOCKWAY_LOG_FILE", ""), "Optional JSONL event log file path")
-	otelEndpoint := fs.String("otel-endpoint", envStr("OTEL_EXPORTER_OTLP_ENDPOINT", ""), "Optional OTLP collector endpoint")
-	otelProtocol := fs.String("otel-protocol", envStr("OTEL_EXPORTER_OTLP_PROTOCOL", ""), "OTLP protocol: http/protobuf|grpc")
-	otelService := fs.String("otel-service-name", envStr("OTEL_SERVICE_NAME", ""), "OTEL service.name")
-	shutdownTimeout := fs.Duration("shutdown-timeout", envDuration("MOCKWAY_SHUTDOWN_TIMEOUT", 10*time.Second), "Graceful shutdown timeout")
+	defaults := serveOptions{
+		stateDBPath:     envStr("MOCKWAY_STATE_DB", ""),
+		host:            envStr("MOCKWAY_HOST", "0.0.0.0"),
+		port:            envInt("MOCKWAY_PORT", 4000),
+		adminPort:       envInt("MOCKWAY_ADMIN_PORT", 4001),
+		singlePort:      envBool("MOCKWAY_SINGLE_PORT", false),
+		adminPrefix:     envStr("MOCKWAY_ADMIN_PREFIX", "/_mockway"),
+		adminToken:      envStr("MOCKWAY_ADMIN_TOKEN", ""),
+		noUI:            envBool("MOCKWAY_NO_UI", false),
+		noAdmin:         envBool("MOCKWAY_NO_ADMIN", false),
+		ephemeral:       envBool("MOCKWAY_EPHEMERAL", false),
+		addrFile:        envStr("MOCKWAY_ADDR_FILE", ""),
+		scenario:        envStr("MOCKWAY_SCENARIO", ""),
+		fallbackProxy:   envStr("MOCKWAY_FALLBACK_PROXY", ""),
+		watchFiles:      envBool("MOCKWAY_WATCH", false),
+		logLevel:        envStr("MOCKWAY_LOG_LEVEL", ""),
+		logFormat:       envStr("MOCKWAY_LOG_FORMAT", ""),
+		logBodies:       envBool("MOCKWAY_LOG_BODIES", false),
+		logRedact:       envBool("MOCKWAY_LOG_REDACT", true),
+		logFile:         envStr("MOCKWAY_LOG_FILE", ""),
+		otelEndpoint:    envStr("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		otelProtocol:    envStr("OTEL_EXPORTER_OTLP_PROTOCOL", ""),
+		otelService:     envStr("OTEL_SERVICE_NAME", ""),
+		shutdownTimeout: envDuration("MOCKWAY_SHUTDOWN_TIMEOUT", 10*time.Second),
+	}
+	opts, mocksFlag, scenarioFilesFlag := bindServeFlags(fs, defaults)
 	_ = fs.Parse(args)
+	finalizeServeOptions(fs, opts, mocksFlag, scenarioFilesFlag)
 
-	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
-	localMocksDirs := resolveMocksDirs(mocksFlag, envStr("MOCKWAY_MOCKS_DIR", ""))
-
-	var gitSyncer *gitsync.Syncer
-	if strings.TrimSpace(*gitRepo) != "" {
-		var err error
-		gitSyncer, err = gitsync.New(gitsync.Config{
-			RepoURL:               *gitRepo,
-			Ref:                   *gitRef,
-			SubPath:               *gitPath,
-			CacheDir:              *gitCacheDir,
-			Token:                 *gitToken,
-			TokenFile:             *gitTokenFile,
-			Username:              *gitUsername,
-			SSHKey:                *gitSSHKey,
-			SSHKeyFile:            *gitSSHKeyFile,
-			SSHPassphrase:         *gitSSHPassphrase,
-			KnownHostsFile:        *gitSSHKnownHosts,
-			InsecureIgnoreHostKey: *gitSSHInsecure,
-			PollInterval:          *gitPoll,
-		})
-		if err != nil {
-			return fmt.Errorf("init git sync: %w", err)
-		}
-		defer func() { _ = gitSyncer.Close() }()
-		if _, _, err := gitSyncer.Sync(rootCtx); err != nil {
-			return fmt.Errorf("initial git sync: %w", err)
-		}
-	}
-
-	effectiveDirs := func() []string {
-		var dirs []string
-		if gitSyncer != nil {
-			if gd := gitSyncer.MocksDir(); gd != "" {
-				dirs = append(dirs, gd)
-			}
-		}
-		dirs = append(dirs, localMocksDirs...)
-		return dirs
-	}
-
-	// Load mocks directories (Git base + local --mocks overlays) if provided
-	loaded := &parser.LoadedMocks{
-		Config:    domain.DefaultConfig(),
-		Scenarios: map[string]*domain.Scenario{},
-	}
-	initDirs := effectiveDirs()
-	if len(initDirs) > 0 {
-		var err error
-		loaded, err = parser.LoadDirectories(initDirs)
-		if err != nil {
-			return fmt.Errorf("load mocks directories %v: %w", initDirs, err)
-		}
-		if loaded.Result.HasErrors() {
-			for _, e := range loaded.Result.Errors {
-				fmt.Fprintln(os.Stderr, e.Error())
-			}
-			return fmt.Errorf("mocks validation failed with %d error(s)", len(loaded.Result.Errors))
-		}
-	}
-
-	// Merge CLI/env overrides into Config
-	cfg := loaded.Config
-	if *fallbackProxy != "" {
-		cfg.FallbackProxy.Enabled = true
-		cfg.FallbackProxy.Target = *fallbackProxy
-	}
-	if *logLevel != "" {
-		cfg.Logging.Level = *logLevel
-	}
-	if *logFormat != "" {
-		cfg.Logging.Format = *logFormat
-	}
-	if *logBodies {
-		cfg.Logging.IncludeBodies = true
-	}
-	if *logFile != "" {
-		cfg.Logging.JSONLFile = *logFile
-	}
-	if *otelEndpoint != "" {
-		cfg.Telemetry.OTLPEndpoint = *otelEndpoint
-	}
-	if *otelProtocol != "" {
-		cfg.Telemetry.OTLPProtocol = *otelProtocol
-	}
-	if *otelService != "" {
-		cfg.Telemetry.ServiceName = *otelService
-	}
-
-	lg := logging.New(cfg.Logging, *logRedact, os.Stdout)
-	tel, err := telemetry.Init(rootCtx, cfg.Telemetry)
+	inst, err := startInstance(sigCtx, *opts)
 	if err != nil {
-		return fmt.Errorf("init telemetry: %w", err)
-	}
-	defer func() {
-		shCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = tel.Shutdown(shCtx)
-	}()
-
-	ins, err := inspector.New(cfg.Inspector.MaxEvents, cfg.Inspector.MaxBodyBytes, cfg.Logging.JSONLFile)
-	if err != nil {
-		return fmt.Errorf("init inspector: %w", err)
-	}
-	defer func() { _ = ins.Close() }()
-
-	st := store.New(cfg, loaded.Defaults, loaded.Scenarios)
-	st.SetAuditCallback(func(ev domain.AuditEvent) {
-		ins.RecordAudit(&ev)
-		lg.LogAudit(context.Background(), &ev)
-	})
-
-	if strings.TrimSpace(*stateDBPath) != "" {
-		backend, err := state.OpenSQLite(*stateDBPath)
-		if err != nil {
-			return fmt.Errorf("open state db %q: %w", *stateDBPath, err)
-		}
-		warnings, err := st.AttachBackend(rootCtx, backend)
-		if err != nil {
-			_ = backend.Close()
-			return fmt.Errorf("load state db %q: %w", *stateDBPath, err)
-		}
-		for _, w := range warnings {
-			lg.Slog().Warn(w, "component", "loader", "state_db", *stateDBPath)
-		}
-		// Explicit CLI --fallback-proxy flag overrides persisted state and updates DB.
-		if *fallbackProxy != "" {
-			st.UpdateFallbackProxy(cfg.FallbackProxy)
-		}
-	}
-
-	st.StartReaper(rootCtx, 5*time.Second)
-
-	if *scenario != "" {
-		if err := st.ActivateScenario(*scenario); err != nil {
-			_ = st.CloseBackend()
-			return fmt.Errorf("activate initial scenario %q: %w", *scenario, err)
-		}
-	}
-
-	chainEng := chain.New(rootCtx, 100, tel, lg, ins, st.Config)
-
-	reloadDiskOnlyFn := func() (*parser.LoadedMocks, error) {
-		dirs := effectiveDirs()
-		if len(dirs) == 0 {
-			return nil, fmt.Errorf("no --mocks directory or --git-repo configured")
-		}
-		fresh, err := parser.LoadDirectories(dirs)
-		if err != nil {
-			return fresh, err
-		}
-		if fresh.Result.HasErrors() {
-			return fresh, fmt.Errorf("validation failed with %d error(s)", len(fresh.Result.Errors))
-		}
-		// Preserve CLI fallback proxy override if set
-		newCfg := fresh.Config
-		if *fallbackProxy != "" {
-			newCfg.FallbackProxy.Enabled = true
-			newCfg.FallbackProxy.Target = *fallbackProxy
-		}
-		st.SwapDiskSnapshot(newCfg, fresh.Defaults, fresh.Scenarios)
-		return fresh, nil
-	}
-
-	gitSyncAndReloadFn := func(ctx context.Context) (bool, string, *parser.LoadedMocks, error) {
-		if gitSyncer == nil {
-			return false, "", nil, fmt.Errorf("git sync is not configured")
-		}
-		changed, commit, err := gitSyncer.Sync(ctx)
-		if err != nil {
-			return false, commit, nil, err
-		}
-		fresh, rErr := reloadDiskOnlyFn()
-		return changed, commit, fresh, rErr
-	}
-
-	reloadFn := func() (*parser.LoadedMocks, error) {
-		if gitSyncer != nil {
-			if _, _, err := gitSyncer.Sync(rootCtx); err != nil {
-				return nil, fmt.Errorf("git sync failed: %w", err)
-			}
-		}
-		return reloadDiskOnlyFn()
-	}
-
-	if gitSyncer != nil && *gitPoll > 0 {
-		gitSyncer.StartPolling(rootCtx, func(commit string, syncErr error) {
-			if syncErr != nil {
-				lg.Slog().Error("git poll sync failed (keeping previous snapshot)",
-					"component", "loader",
-					"error", syncErr.Error(),
-				)
-				ev := &domain.AuditEvent{
-					ID:        domain.NewID("aud"),
-					Type:      "audit",
-					Timestamp: time.Now().UTC(),
-					Action:    "git.sync_failed",
-					TargetID:  "git",
-					Actor:     "git-poll",
-					Summary:   fmt.Sprintf("Git poll sync failed: %v", syncErr),
-					Details:   map[string]any{"source": "poll", "error": syncErr.Error()},
-				}
-				ins.RecordAudit(ev)
-				lg.LogAudit(rootCtx, ev)
-				return
-			}
-			fresh, rErr := reloadDiskOnlyFn()
-			if rErr != nil {
-				lg.Slog().Error("git poll reload validation failed (keeping previous snapshot)",
-					"component", "loader",
-					"commit", commit,
-					"error", rErr.Error(),
-				)
-				ev := &domain.AuditEvent{
-					ID:        domain.NewID("aud"),
-					Type:      "audit",
-					Timestamp: time.Now().UTC(),
-					Action:    "git.sync_failed",
-					TargetID:  commit,
-					Actor:     "git-poll",
-					Summary:   fmt.Sprintf("Git poll reload failed: %v", rErr),
-					Details:   map[string]any{"source": "poll", "commit": commit, "error": rErr.Error()},
-				}
-				ins.RecordAudit(ev)
-				lg.LogAudit(rootCtx, ev)
-				return
-			}
-			lg.Slog().Info("synced mocks from git repository",
-				"component", "loader",
-				"commit", commit,
-				"default_routes", len(fresh.Defaults),
-				"scenarios_count", len(fresh.Scenarios),
-			)
-			ev := &domain.AuditEvent{
-				ID:        domain.NewID("aud"),
-				Type:      "audit",
-				Timestamp: time.Now().UTC(),
-				Action:    "git.synced",
-				TargetID:  commit,
-				Actor:     "git-poll",
-				Summary:   fmt.Sprintf("Synced Git commit %s (%d default routes, %d scenarios)", commit, len(fresh.Defaults), len(fresh.Scenarios)),
-				Details:   map[string]any{"source": "poll", "commit": commit, "default_routes": len(fresh.Defaults), "scenarios_count": len(fresh.Scenarios)},
-			}
-			ins.RecordAudit(ev)
-			lg.LogAudit(rootCtx, ev)
-		})
-	}
-
-	if *watchFiles && len(localMocksDirs) > 0 {
-		watcher.WatchDirs(rootCtx, localMocksDirs, watcher.Options{
-			Interval: 400 * time.Millisecond,
-			Debounce: 150 * time.Millisecond,
-		}, func(cs watcher.ChangeSet) {
-			changed := cs.Files()
-			fresh, err := reloadDiskOnlyFn()
-			if err != nil {
-				lg.Slog().Error("hot-reload failed (keeping previous snapshot)",
-					"component", "loader",
-					"changed_files", changed,
-					"error", err.Error(),
-				)
-				ev := &domain.AuditEvent{
-					ID:        domain.NewID("aud"),
-					Type:      "audit",
-					Timestamp: time.Now().UTC(),
-					Action:    "mocks.reload_failed",
-					TargetID:  "disk",
-					Actor:     "watcher",
-					Summary:   fmt.Sprintf("Hot-reload failed: %v", err),
-					Details:   map[string]any{"source": "watch", "changed_files": changed, "error": err.Error()},
-				}
-				ins.RecordAudit(ev)
-				lg.LogAudit(rootCtx, ev)
-				return
-			}
-			scNames := make([]string, 0, len(fresh.Scenarios))
-			for name := range fresh.Scenarios {
-				scNames = append(scNames, name)
-			}
-			sort.Strings(scNames)
-			lg.Slog().Info("hot-reloaded mocks from disk",
-				"component", "loader",
-				"changed_files", changed,
-				"default_routes", len(fresh.Defaults),
-				"scenarios_count", len(fresh.Scenarios),
-			)
-			ev := &domain.AuditEvent{
-				ID:        domain.NewID("aud"),
-				Type:      "audit",
-				Timestamp: time.Now().UTC(),
-				Action:    "mocks.reloaded",
-				TargetID:  "disk",
-				Actor:     "watcher",
-				Summary:   fmt.Sprintf("Hot-reloaded %d default routes and %d scenarios (%d file(s) changed)", len(fresh.Defaults), len(fresh.Scenarios), len(changed)),
-				Details: map[string]any{
-					"source":         "watch",
-					"changed_files":  changed,
-					"default_routes": len(fresh.Defaults),
-					"scenarios":      scNames,
-				},
-			}
-			ins.RecordAudit(ev)
-			lg.LogAudit(rootCtx, ev)
-		})
-	}
-
-	dp := server.NewDataPlane(st, chainEng, ins, lg, tel)
-	dp.SetShutdownContext(rootCtx)
-
-	var servers []*http.Server
-	dataAddr := fmt.Sprintf("%s:%d", *host, *port)
-	adminAddr := ""
-
-	mocksDirDisplay := strings.Join(localMocksDirs, string(os.PathListSeparator))
-	if *singlePort {
-		prefix := "/" + strings.Trim(*adminPrefix, "/")
-		apiPrefix := prefix + "/api"
-		adm := admin.New(rootCtx, apiPrefix, mocksDirDisplay, st, chainEng, ins, lg, tel, reloadFn)
-		adm.SetMocksDirs(localMocksDirs)
-		adm.SetAdminToken(*adminToken)
-		if gitSyncer != nil {
-			adm.SetGitSync(gitSyncer, *gitWebhookSecret, gitSyncAndReloadFn)
-		}
-		uiHandler := ui.Handler(prefix, apiPrefix)
-
-		rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, apiPrefix+"/") || r.URL.Path == apiPrefix {
-				adm.ServeHTTP(w, r)
-				return
-			}
-			if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
-				uiHandler.ServeHTTP(w, r)
-				return
-			}
-			dp.ServeHTTP(w, r)
-		})
-		servers = append(servers, &http.Server{
-			Addr:              dataAddr,
-			Handler:           rootHandler,
-			ReadHeaderTimeout: 10 * time.Second,
-		})
-		adminAddr = dataAddr + prefix
-	} else {
-		adm := admin.New(rootCtx, "/_admin", mocksDirDisplay, st, chainEng, ins, lg, tel, reloadFn)
-		adm.SetMocksDirs(localMocksDirs)
-		adm.SetAdminToken(*adminToken)
-		if gitSyncer != nil {
-			adm.SetGitSync(gitSyncer, *gitWebhookSecret, gitSyncAndReloadFn)
-		}
-		uiHandler := ui.Handler("", "/_admin")
-		adminMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/_admin") {
-				adm.ServeHTTP(w, r)
-				return
-			}
-			uiHandler.ServeHTTP(w, r)
-		})
-		adminAddr = fmt.Sprintf("%s:%d", *host, *adminPort)
-		servers = append(servers,
-			&http.Server{Addr: dataAddr, Handler: dp, ReadHeaderTimeout: 10 * time.Second},
-			&http.Server{Addr: adminAddr, Handler: adminMux, ReadHeaderTimeout: 10 * time.Second},
-		)
-	}
-
-	lg.Slog().Info("mockway started",
-		"component", "lifecycle",
-		"event", "startup",
-		"data_addr", dataAddr,
-		"admin_addr", adminAddr,
-		"single_port", *singlePort,
-		"mocks_dirs", localMocksDirs,
-		"git_sync_enabled", gitSyncer != nil,
-		"default_routes", len(loaded.Defaults),
-		"scenarios_count", len(loaded.Scenarios),
-		"admin_auth_enabled", strings.TrimSpace(*adminToken) != "",
-		"otel_enabled", tel.OTLPEnabled(),
-	)
-
-	errCh := make(chan error, len(servers))
-	for _, srv := range servers {
-		s := srv
-		go func() {
-			if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-			}
-		}()
-	}
-
-	select {
-	case <-rootCtx.Done():
-		// Restore default OS signal handling so a second Ctrl+C forces immediate exit.
-		stopSignals()
-		lg.Slog().Info("shutting down gracefully (press Ctrl+C again to force)",
-			"component", "lifecycle",
-			"event", "shutdown_start",
-			"timeout", shutdownTimeout.String(),
-		)
-	case err := <-errCh:
-		stopSignals()
 		return err
 	}
 
-	shCtx, cancel := context.WithTimeout(context.Background(), *shutdownTimeout)
-	defer cancel()
-
-	var srvWG sync.WaitGroup
-	for _, srv := range servers {
-		s := srv
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
-			if err := s.Shutdown(shCtx); err != nil {
-				_ = s.Close()
-			}
-		}()
+	select {
+	case <-sigCtx.Done():
+		// Restore default OS signal handling so a second Ctrl+C forces immediate exit.
+		stopSignals()
+		inst.lg.Slog().Info("shutting down gracefully (press Ctrl+C again to force)",
+			"component", "lifecycle",
+			"event", "shutdown_start",
+			"timeout", opts.shutdownTimeout.String(),
+		)
+	case err := <-inst.errCh:
+		stopSignals()
+		inst.shutdown()
+		return err
 	}
-	srvWG.Wait()
 
-	streamsDrained := dp.WaitStreams(*shutdownTimeout)
-	drained := chainEng.Wait(*shutdownTimeout)
-	if err := st.CloseBackend(); err != nil {
-		lg.Slog().Error("failed to close state db cleanly", "component", "lifecycle", "error", err.Error())
-	}
-	lg.Slog().Info("mockway stopped",
-		"component", "lifecycle",
-		"event", "shutdown",
-		"active_streams_drained", streamsDrained,
-		"active_chains_drained", drained,
-	)
+	inst.shutdown()
 	return nil
 }
 

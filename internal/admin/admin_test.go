@@ -19,6 +19,7 @@ import (
 	"github.com/lramosduarte/mockway/internal/domain"
 	"github.com/lramosduarte/mockway/internal/gitsync"
 	"github.com/lramosduarte/mockway/internal/inspector"
+	"github.com/lramosduarte/mockway/internal/logging"
 	"github.com/lramosduarte/mockway/internal/parser"
 	"github.com/lramosduarte/mockway/internal/store"
 	"github.com/lramosduarte/mockway/internal/telemetry"
@@ -444,5 +445,102 @@ func TestGitSyncAndWebhookEndpoints(t *testing.T) {
 	adm.ServeHTTP(rec, whOK)
 	if rec.Code != http.StatusOK || syncCalls != 2 || !strings.Contains(rec.Body.String(), `"synced":true`) {
 		t.Fatalf("valid webhook failed: status=%d calls=%d body=%s", rec.Code, syncCalls, rec.Body.String())
+	}
+}
+
+func TestHealthReadyProbesAndChainsWait(t *testing.T) {
+	cfg := domain.DefaultConfig()
+	st := store.New(cfg, nil, map[string]*domain.Scenario{
+		"fraud-review": {Name: "fraud-review", Source: "disk"},
+	})
+	if err := st.ActivateScenario("fraud-review"); err != nil {
+		t.Fatalf("ActivateScenario: %v", err)
+	}
+	tel, err := telemetry.Init(context.Background(), cfg.Telemetry)
+	if err != nil {
+		t.Fatalf("telemetry.Init: %v", err)
+	}
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+	ins, err := inspector.New(50, 10240, "")
+	if err != nil {
+		t.Fatalf("inspector.New: %v", err)
+	}
+	defer func() { _ = ins.Close() }()
+	lg := logging.New(cfg.Logging, true, io.Discard)
+	ch := chain.New(context.Background(), 10, tel, lg, ins, st.Config)
+
+	adm := New(context.Background(), "/_admin", "", st, ch, ins, lg, tel, nil)
+	adm.SetAdminToken("secret-token")
+
+	// 1. /health and /ready succeed WITHOUT admin token
+	rec := httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/health", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("GET /health: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/ready", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"fraud-review"`) {
+		t.Fatalf("GET /ready: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Draining transitions /ready to 503 while /health stays 200
+	adm.SetDraining(true)
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"shutting_down"`) {
+		t.Fatalf("GET /ready while draining: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/_admin/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health while draining: status=%d, want 200", rec.Code)
+	}
+	adm.SetDraining(false)
+
+	// 3. POST /_admin/chains/wait requires auth and returns 200 when idle
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/_admin/chains/wait", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /chains/wait unauth: status=%d, want 401", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/_admin/chains/wait?timeout=1s", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"drained":true`) {
+		t.Fatalf("POST /chains/wait idle: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Active blocking chain returns 408 on timeout, then 200 once released
+	gate := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-gate
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	run := ch.Dispatch(context.Background(), "evt_block", &domain.Route{
+		ID:    "r-chain",
+		Chain: []domain.ChainStep{{ID: "s1", Method: "POST", URL: upstream.URL}},
+	}, nil, nil, "")
+
+	req = httptest.NewRequest(http.MethodPost, "/_admin/chains/wait", strings.NewReader(`{"chain_id":"`+run.ID+`","timeout":"40ms"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestTimeout || !strings.Contains(rec.Body.String(), `"drained":false`) {
+		t.Fatalf("POST /chains/wait timeout: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	close(gate)
+	req = httptest.NewRequest(http.MethodPost, "/_admin/chains/wait?event_id=evt_block&timeout=2s", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	adm.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"drained":true`) {
+		t.Fatalf("POST /chains/wait drained: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

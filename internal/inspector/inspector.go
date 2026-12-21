@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -293,6 +294,80 @@ func (ins *Inspector) Clear() {
 	ins.ringHead = 0
 	ins.ringLen = 0
 	ins.trafficByID = make(map[string]*domain.TrafficEvent, ins.maxEvents)
+}
+
+// DumpJSONL snapshots all stored traffic, audit, and standalone chain runs in chronological order
+// and writes them as newline-delimited JSON to path. Returns the number of lines written.
+func (ins *Inspector) DumpJSONL(path string) (int, error) {
+	if strings.TrimSpace(path) == "" {
+		return 0, fmt.Errorf("dump path is required")
+	}
+
+	ins.mu.RLock()
+	items := make([]any, 0, ins.ringLen+len(ins.chainsByID))
+	linkedChains := make(map[string]bool, ins.ringLen)
+	for i := 0; i < ins.ringLen; i++ {
+		rec := ins.ring[(ins.ringHead+i)%ins.maxEvents]
+		switch rec.kind {
+		case "traffic":
+			if rec.traffic == nil {
+				continue
+			}
+			cp := *rec.traffic
+			if cp.ChainRunID != "" {
+				linkedChains[cp.ChainRunID] = true
+				if run, ok := ins.chainsByID[cp.ChainRunID]; ok {
+					cp.ChainRun = cloneChainRun(run)
+				}
+			}
+			items = append(items, &cp)
+		case "audit":
+			if rec.audit == nil {
+				continue
+			}
+			cp := *rec.audit
+			items = append(items, &cp)
+		}
+	}
+	var extraChains []*domain.ChainRun
+	for id, run := range ins.chainsByID {
+		if !linkedChains[id] {
+			extraChains = append(extraChains, cloneChainRun(run))
+		}
+	}
+	ins.mu.RUnlock()
+
+	sort.Slice(extraChains, func(i, j int) bool {
+		return extraChains[i].StartedAt.Before(extraChains[j].StartedAt)
+	})
+	for _, run := range extraChains {
+		items = append(items, run)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return 0, fmt.Errorf("create dump directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, fmt.Errorf("open dump file %q: %w", path, err)
+	}
+	written := 0
+	for _, item := range items {
+		b, mErr := json.Marshal(item)
+		if mErr != nil {
+			_ = f.Close()
+			return written, fmt.Errorf("marshal event: %w", mErr)
+		}
+		if _, wErr := f.Write(append(b, '\n')); wErr != nil {
+			_ = f.Close()
+			return written, fmt.Errorf("write dump file: %w", wErr)
+		}
+		written++
+	}
+	if err := f.Close(); err != nil {
+		return written, fmt.Errorf("close dump file: %w", err)
+	}
+	return written, nil
 }
 
 // Subscribe registers an SSE listener for the requested event categories (empty = all).

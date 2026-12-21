@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -59,6 +60,12 @@ type API struct {
 	gitSync          *gitsync.Syncer
 	gitWebhookSecret string
 	gitSyncFn        GitSyncFunc
+	draining         atomic.Bool
+}
+
+// SetDraining marks whether the server is shutting down so GET /_admin/ready returns 503.
+func (a *API) SetDraining(draining bool) {
+	a.draining.Store(draining)
 }
 
 // SetMocksDirs records the full ordered list of mock directories exposed in /_admin/status.
@@ -127,8 +134,14 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path = "/"
 	}
 
-	// Auth login/logout and Git push webhook endpoints use their own authentication gates.
+	// Probe endpoints (/health, /ready), auth login/logout, and Git push webhook bypass standard admin token auth.
 	switch {
+	case path == "/health" && r.Method == http.MethodGet:
+		a.handleHealth(w, r)
+		return
+	case path == "/ready" && r.Method == http.MethodGet:
+		a.handleReady(w, r)
+		return
 	case path == "/auth/login" && r.Method == http.MethodPost:
 		a.handleAuthLogin(w, r)
 		return
@@ -173,6 +186,29 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "unknown admin endpoint: "+r.Method+" "+path, nil)
 	}
+}
+
+func (a *API) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": Version,
+	})
+}
+
+func (a *API) handleReady(w http.ResponseWriter, _ *http.Request) {
+	if a.draining.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":  "shutting_down",
+			"version": Version,
+		})
+		return
+	}
+	_, active := a.store.ListScenarios()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "ready",
+		"version":         Version,
+		"active_scenario": active,
+	})
 }
 
 func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -1330,6 +1366,10 @@ func (a *API) handlePromoteEvent(w http.ResponseWriter, r *http.Request, eventID
 
 func (a *API) dispatchChains(w http.ResponseWriter, r *http.Request, path string) {
 	rest := strings.TrimPrefix(path, "/chains/")
+	if rest == "wait" && r.Method == http.MethodPost {
+		a.handleChainsWait(w, r)
+		return
+	}
 	if strings.HasSuffix(rest, "/replay") && r.Method == http.MethodPost {
 		runID := strings.TrimSuffix(rest, "/replay")
 		oldRun, ok := a.ins.GetChainRun(runID)
@@ -1401,6 +1441,72 @@ func (a *API) dispatchChains(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", nil)
+}
+
+func (a *API) handleChainsWait(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Timeout string `json:"timeout"`
+		ChainID string `json:"chain_id"`
+		EventID string `json:"event_id"`
+	}
+	if err := decodeJSONOptional(r.Body, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload", err.Error(), nil)
+		return
+	}
+
+	q := r.URL.Query()
+	timeoutRaw := strings.TrimSpace(body.Timeout)
+	if v := strings.TrimSpace(q.Get("timeout")); v != "" {
+		timeoutRaw = v
+	}
+	chainID := strings.TrimSpace(body.ChainID)
+	if v := strings.TrimSpace(q.Get("chain_id")); v != "" {
+		chainID = v
+	}
+	eventID := strings.TrimSpace(body.EventID)
+	if v := strings.TrimSpace(q.Get("event_id")); v != "" {
+		eventID = v
+	}
+
+	if chainID != "" && eventID != "" {
+		writeError(w, http.StatusBadRequest, "validation_error", "chain_id and event_id are mutually exclusive", nil)
+		return
+	}
+
+	timeout := 10 * time.Second
+	if timeoutRaw != "" {
+		d, err := time.ParseDuration(timeoutRaw)
+		if err != nil || d <= 0 || d > 5*time.Minute {
+			writeError(w, http.StatusBadRequest, "validation_error", "timeout must be a valid positive duration <= 5m", nil)
+			return
+		}
+		timeout = d
+	}
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	var drained bool
+	switch {
+	case chainID != "":
+		drained = a.chain.WaitRun(ctx, chainID)
+	case eventID != "":
+		drained = a.chain.WaitEvent(ctx, eventID)
+	default:
+		drained = a.chain.WaitIdle(ctx)
+	}
+
+	resp := map[string]any{
+		"drained":       drained,
+		"active_chains": a.chain.ActiveCount(),
+		"elapsed_ms":    time.Since(start).Milliseconds(),
+	}
+	if !drained {
+		writeJSON(w, http.StatusRequestTimeout, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- Helpers ---

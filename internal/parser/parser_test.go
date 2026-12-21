@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -377,5 +378,106 @@ func TestLoadDirectoriesLayeredMerge(t *testing.T) {
 	outage := loaded.Scenarios["outage"]
 	if outage == nil || len(outage.Routes) != 2 {
 		t.Fatalf("expected merged outage scenario with 2 routes, got %+v", outage)
+	}
+}
+
+func TestLoadSourcesFlatSingleFileZipAndScenarioFiles(t *testing.T) {
+	tmp := t.TempDir()
+
+	writeZip := func(zipPath string, files map[string]string) {
+		t.Helper()
+		f, err := os.Create(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for name, content := range files {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Flat directory passed to --mocks (no default/ or scenarios/ subdirs)
+	flatDir := filepath.Join(tmp, "flat-mocks")
+	if err := os.MkdirAll(flatDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(flatDir, "ping.md"), []byte("---\nid: ping\nmatch:\n  method: GET\n  path: /ping\n---\n## Response\n```yaml\nstatus: 200\n```\n```json\n{\"ok\":true}\n```\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loadedFlat, err := LoadDirectory(flatDir)
+	if err != nil || loadedFlat.Result.HasErrors() {
+		t.Fatalf("LoadDirectory(flat) failed: err=%v errs=%+v", err, loadedFlat.Result.Errors)
+	}
+	if len(loadedFlat.Defaults) != 1 || loadedFlat.Defaults[0].ID != "ping" {
+		t.Fatalf("expected 1 default route 'ping', got %+v", loadedFlat.Defaults)
+	}
+
+	// 2. Single .md file passed to --mocks
+	singleFile := filepath.Join(tmp, "solo.md")
+	if err := os.WriteFile(singleFile, []byte("---\nid: solo\nmatch:\n  method: GET\n  path: /solo\n---\n## Response\n```yaml\nstatus: 204\n```\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loadedSolo, err := LoadDirectory(singleFile)
+	if err != nil || loadedSolo.Result.HasErrors() {
+		t.Fatalf("LoadDirectory(single.md) failed: err=%v errs=%+v", err, loadedSolo.Result.Errors)
+	}
+	if len(loadedSolo.Defaults) != 1 || loadedSolo.Defaults[0].ID != "solo" {
+		t.Fatalf("expected 1 default route 'solo', got %+v", loadedSolo.Defaults)
+	}
+
+	// 3. Multi-scenario .zip passed via --scenario-file on top of flat base defaults
+	multiZip := filepath.Join(tmp, "bundle.zip")
+	writeZip(multiZip, map[string]string{
+		"scenarios/outage/ping.md":   "---\nid: ping\nmatch:\n  method: GET\n  path: /ping\n---\n## Response\n```yaml\nstatus: 503\n```\n",
+		"scenarios/degraded/ping.md": "---\nid: ping\nmatch:\n  method: GET\n  path: /ping\n---\n## Response\n```yaml\nstatus: 429\n```\n",
+	})
+	loadedMulti, scNames, err := LoadSources([]string{flatDir}, []string{multiZip})
+	if err != nil || loadedMulti.Result.HasErrors() {
+		t.Fatalf("LoadSources(multiZip) failed: err=%v errs=%+v", err, loadedMulti.Result.Errors)
+	}
+	if len(scNames) != 2 || scNames[0] != "degraded" || scNames[1] != "outage" {
+		t.Fatalf("expected scenario names [degraded outage], got %+v", scNames)
+	}
+	if loadedMulti.Scenarios["outage"] == nil || loadedMulti.Scenarios["degraded"] == nil {
+		t.Fatalf("expected both scenarios loaded, got %+v", loadedMulti.Scenarios)
+	}
+
+	// 4. Flat .zip passed via --scenario-file derives scenario name from zip filename
+	flatZip := filepath.Join(tmp, "checkout-timeout.zip")
+	writeZip(flatZip, map[string]string{
+		"timeout.md": "---\nid: ping\nmatch:\n  method: GET\n  path: /ping\n---\n## Response\n```yaml\nstatus: 504\n```\n",
+	})
+	loadedSingleSc, singleScNames, err := LoadSources([]string{flatDir}, []string{flatZip})
+	if err != nil || loadedSingleSc.Result.HasErrors() {
+		t.Fatalf("LoadSources(flatZip) failed: err=%v errs=%+v", err, loadedSingleSc.Result.Errors)
+	}
+	if len(singleScNames) != 1 || singleScNames[0] != "checkout-timeout" {
+		t.Fatalf("expected [checkout-timeout], got %+v", singleScNames)
+	}
+
+	// 5. Duplicate route ID inside the same scenario in a zip must fail validation
+	dupZip := filepath.Join(tmp, "dup.zip")
+	writeZip(dupZip, map[string]string{
+		"scenarios/conflict/a.md": "---\nid: dup-id\nmatch:\n  method: GET\n  path: /a\n---\n## Response\n```yaml\nstatus: 200\n```\n",
+		"scenarios/conflict/b.md": "---\nid: dup-id\nmatch:\n  method: GET\n  path: /b\n---\n## Response\n```yaml\nstatus: 200\n```\n",
+	})
+	loadedDup, _, err := LoadSources(nil, []string{dupZip})
+	if err != nil {
+		t.Fatalf("unexpected fatal error: %v", err)
+	}
+	if !loadedDup.Result.HasErrors() {
+		t.Fatalf("expected validation error for duplicate route id inside same scenario")
 	}
 }
